@@ -1,45 +1,24 @@
 name: build-apk
 on: [workflow_dispatch, push]
 jobs:
-  build:
+  probe:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        id: co
-      - name: Pick ref
-        id: pick
+      - name: Probe
         run: |
-          set +e
-          SHA=9468d84039b8d49c42157436cbbe8073e07365cc
-          TAG=v2026.11.1-bwpm
-          picked=""
-          git fetch --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG" 2>&1 | tail -2
-          if git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then picked="$TAG"; fi
-          if [ -z "$picked" ]; then
-            git remote add up https://github.com/bitwarden/android.git 2>/dev/null
-            git fetch --depth=1 up "refs/tags/$TAG" 2>&1 | tail -2
-            if git rev-parse -q --verify FETCH_HEAD > /dev/null; then git tag -f "$TAG" FETCH_HEAD >/dev/null 2>&1; picked="$TAG"; fi
-          fi
-          if [ -z "$picked" ]; then
-            git fetch --depth=1 origin "$SHA" 2>&1 | tail -2
-            if git rev-parse -q --verify FETCH_HEAD > /dev/null; then git tag -f "$TAG" FETCH_HEAD >/dev/null 2>&1; picked="$TAG"; fi
-          fi
-          echo "picked=$picked"
-          if [ -n "$picked" ]; then git checkout -q -f "$picked"; fi
-          git --no-pager log -1 --format='HEAD=%H'
-          echo "ksp=$(grep -E '^ksp ' gradle/libs.versions.toml 2>/dev/null | head -1)"
-      - name: Net probe
-        id: net
-        run: |
-          set +e
-          G=https://maven.aliyun.com/repository/gradle-plugin/com/google/devtools/ksp/com.google.devtools.ksp.gradle.plugin/2.3.12/com.google.devtools.ksp.gradle.plugin-2.3.12.pom
-          P=https://maven.aliyun.com/repository/public/com/google/devtools/ksp/symbol-processing-gradle-plugin/2.3.12/symbol-processing-gradle-plugin-2.3.12.pom
-          T=https://mirrors.cloud.tencent.com/nexus/repository/maven-public/com/google/devtools/ksp/symbol-processing-gradle-plugin/2.3.12/symbol-processing-gradle-plugin-2.3.12.pom
-          C=https://repo1.maven.org/maven2/com/google/devtools/ksp/symbol-processing-gradle-plugin/2.3.12/symbol-processing-gradle-plugin-2.3.12.pom
-          O=https://plugins.gradle.org/m2/com/google/devtools/ksp/com.google.devtools.ksp.gradle.plugin/2.3.12/com.google.devtools.ksp.gradle.plugin-2.3.12.pom
-          A=https://maven.aliyun.com/repository/google/com/android/tools/build/gradle/9.4.1/gradle-9.4.1.pom
-          for u in "$G" "$P" "$T" "$C" "$O" "$A"; do
-            code=$(curl -sS -m 15 -o /tmp/body -w '%{http_code}' "$u" 2>/tmp/err)
-            echo "$code  ${u:0:80}"
-            echo "    body: $(head -c 100 /tmp/body 2>/dev/null | tr -d '\n')"
-            echo "    err : $(head -c 100 /tmp/err 2>/dev/null | tr -d '\n')"
+          P=com/google/devtools/ksp
+          F=symbol-processing-gradle-plugin/2.3.12/symbol-processing-gradle-plugin-2.3.12.pom
+          for base in \
+            https://maven.aliyun.com/repository/public \
+            https://maven.aliyun.com/repository/gradle-plugin \
+            https://mirrors.cloud.tencent.com/nexus/repository/maven-public \
+            https://repo1.maven.org/maven2 \
+            https://plugins.gradle.org/m2 ; do
+            code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' "$base/$P/$F")
+            echo "$code  $base"
+          done
+          echo "--- AGP ---"
+          echo "$(curl -sS -m 20 -o /dev/null -w '%{http_code}' https://maven.aliyun.com/repository/google/com/android/tools/build/gradle/9.4.1/gradle-9.4.1.pom)  aliyun-google"
+          echo "$(curl -sS -m 20 -o /dev/null -w '%{http_code}' https://dl.google.com/dl/android/maven2/com/android/tools/build/gradle/9.4.1/gradle-9.4.1.pom)  dl.google.com"
+          echo "--- env ---"
+          java -version 2>&1 | head -2
