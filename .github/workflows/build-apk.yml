@@ -10,13 +10,39 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: android-actions/setup-android@v3
+      - name: SDK check
+        run: |
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager "platforms;android-37" "build-tools;37.0.0" > "$RUNNER_TEMP/sdk.log" 2>&1 || true
+          tail -c 3000 "$RUNNER_TEMP/sdk.log"
       - name: Stub google-services json
         run: echo '{"project_info":{"project_number":"1","project_id":"bwfork","storage_bucket":"bwfork.appspot.com"},"client":[{"client_info":{"mobilesdk_app_id":"1:1:android:0","android_client_info":{"package_name":"com.x8bit.bitwarden"}},"oauth_client":[],"api_key":[{"current_key":"AIzaSyD000000000000000000000000000000000"}],"services":{"appinvite_service":{"other_platform_oauth_client":[]}}},{"client_info":{"mobilesdk_app_id":"1:1:android:1","android_client_info":{"package_name":"com.x8bit.bitwarden.dev"}},"oauth_client":[],"api_key":[{"current_key":"AIzaSyD000000000000000000000000000000000"}],"services":{"appinvite_service":{"other_platform_oauth_client":[]}}}],"configuration_version":"1"}' > app/google-services.json
       - name: Build
+        id: build
+        continue-on-error: true
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleFdroidDebug --no-daemon --stacktrace 2>&1 | tail -60
-      - uses: actions/upload-artifact@v4
-        with:
-          name: apk
-          path: app/build/outputs/apk/**/*.apk
+          set +e
+          ./gradlew :app:assembleFdroidDebug --no-daemon --stacktrace > "$RUNNER_TEMP/build.log" 2>&1
+          code=$?
+          tail -c 7000 "$RUNNER_TEMP/build.log" > "$RUNNER_TEMP/tail.log"
+          exit $code
+      - name: Diagnose
+        if: always()
+        run: |
+          {
+            echo "## 诊断报告"
+            echo '```'
+            java -version 2>&1 || true
+            echo "SDK_ROOT=$ANDROID_SDK_ROOT"
+            ls "$ANDROID_SDK_ROOT/platforms" 2>/dev/null || echo "无 platforms 目录"
+            ls "$ANDROID_SDK_ROOT/build-tools" 2>/dev/null || echo "无 build-tools 目录"
+            echo "--- sdk.log ---"
+            tail -c 2500 "$RUNNER_TEMP/sdk.log" 2>/dev/null || echo "(无)"
+            echo "--- build tail ---"
+            cat "$RUNNER_TEMP/tail.log" 2>/dev/null || echo "(无 build 日志，说明没走到编译)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Fail if build failed
+        if: steps.build.outcome == 'failure'
+        run: exit 1
