@@ -1,32 +1,78 @@
 name: build-apk
 on: [workflow_dispatch, push]
 jobs:
-  probe:
+  build:
     runs-on: ubuntu-latest
     steps:
-      - name: Probe
+      - uses: actions/checkout@v4
+        id: co
+      - name: Pick ref
+        id: pick
+        run: |
+          set +e
+          TAG=v2026.11.1-bwpm
+          picked=""
+          git fetch --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG" 2>&1 | tail -2
+          if git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then picked="$TAG"; fi
+          if [ -z "$picked" ]; then
+            git remote add up https://github.com/bitwarden/android.git 2>/dev/null
+            git fetch --depth=1 up "refs/tags/$TAG" 2>&1 | tail -2
+            if git rev-parse -q --verify FETCH_HEAD > /dev/null; then git tag -f "$TAG" FETCH_HEAD >/dev/null 2>&1; picked="$TAG"; fi
+          fi
+          echo "picked=$picked" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$picked" ]; then git checkout -q -f "$picked"; fi
+      - uses: actions/setup-java@v4
+        id: jd
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Stub google-services json
+        id: stub
+        run: echo '{"project_info":{"project_number":"1","project_id":"bwfork","storage_bucket":"bwfork.appspot.com"},"client":[{"client_info":{"mobilesdk_app_id":"1:1:android:0","android_client_info":{"package_name":"com.x8bit.bitwarden"}},"oauth_client":[],"api_key":[{"current_key":"AIzaSyD000000000000000000000000000000000"}],"services":{"appinvite_service":{"other_platform_oauth_client":[]}}},{"client_info":{"mobilesdk_app_id":"1:1:android:1","android_client_info":{"package_name":"com.x8bit.bitwarden.dev"}},"oauth_client":[],"api_key":[{"current_key":"AIzaSyD000000000000000000000000000000000"}],"services":{"appinvite_service":{"other_platform_oauth_client":[]}}}],"configuration_version":"1"}' > app/google-services.json
+      - name: Build
+        id: build
+        run: |
+          set +e
+          chmod +x gradlew
+          printf '%s\n' \
+            'beforeSettings { s ->' \
+            '  s.pluginManagement.repositories {' \
+            '    maven { url = "https://maven.aliyun.com/repository/gradle-plugin" }' \
+            '    maven { url = "https://maven.aliyun.com/repository/google" }' \
+            '    maven { url = "https://maven.aliyun.com/repository/public" }' \
+            '  }' \
+            '  s.pluginManagement.resolutionStrategy.eachPlugin { d ->' \
+            '    if (d.requested.id.id == "com.google.devtools.ksp") {' \
+            '      d.useModule("com.google.devtools.ksp:symbol-processing-gradle-plugin:" + d.requested.version)' \
+            '    }' \
+            '  }' \
+            '}' \
+            > /tmp/mirror.gradle
+          echo "=== init script ==="
+          cat /tmp/mirror.gradle
+          printf 'systemProp.org.gradle.internal.repository.max.retries=6\nsystemProp.org.gradle.internal.repository.initial.backoff=1500\n' >> gradle.properties
+          ./gradlew -I /tmp/mirror.gradle :app:assembleFdroidDebug --no-daemon --stacktrace --info > "$RUNNER_TEMP/build.log" 2>&1
+          code=$?
+          echo "code=$code" >> "$GITHUB_STEP_SUMMARY"
+          exit $code
+      - name: Diagnose
+        if: always()
         run: |
           {
-            echo "## 探针结果"
+            echo "## 诊断"
             echo '```'
-            P=com/google/devtools/ksp
-            F=symbol-processing-gradle-plugin/2.3.12/symbol-processing-gradle-plugin-2.3.12.pom
-            for base in \
-              https://maven.aliyun.com/repository/public \
-              https://maven.aliyun.com/repository/gradle-plugin \
-              https://mirrors.cloud.tencent.com/nexus/repository/maven-public \
-              https://repo1.maven.org/maven2 \
-              https://plugins.gradle.org/m2 ; do
-              code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' "$base/$P/$F" 2>&1)
-              echo "ksp  $code  $base"
-            done
-            code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' https://maven.aliyun.com/repository/google/com/android/tools/build/gradle/9.4.1/gradle-9.4.1.pom 2>&1)
-            echo "agp  $code  aliyun-google"
-            code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' https://dl.google.com/dl/android/maven2/com/android/tools/build/gradle/9.4.1/gradle-9.4.1.pom 2>&1)
-            echo "agp  $code  dl.google.com"
-            echo "--- java ---"
-            java -version 2>&1 | head -2
-            echo "--- 代理环境变量 ---"
-            env | grep -iE 'proxy|no_proxy' || echo "(无)"
+            echo "build=${{ steps.build.outcome }}"
+            echo "--- ref ---"
+            git --no-pager log -1 --format='HEAD=%H' 2>/dev/null || echo "(无)"
+            echo "--- apk ---"
+            ls -1 app/build/outputs/apk/*/*/*.apk 2>/dev/null || echo "(无)"
+            echo "--- Resource missing ---"
+            grep -n 'Resource missing' "$RUNNER_TEMP/build.log" 2>/dev/null | grep -i 'ksp\|google.devtools' | head -15 || echo "(无)"
+            echo "--- Could not ---"
+            grep -n 'Could not' "$RUNNER_TEMP/build.log" 2>/dev/null | head -15 || echo "(无)"
+            echo "--- ksp ---"
+            grep -n -i 'devtools.ksp' "$RUNNER_TEMP/build.log" 2>/dev/null | head -20 || echo "(无)"
+            echo "--- tail ---"
+            tail -c 2000 "$RUNNER_TEMP/build.log" 2>/dev/null || echo "(无)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
