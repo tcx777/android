@@ -5,39 +5,35 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        id: co
       - name: Pick ref
-        id: pick
         run: |
-          set +e
-          TAG=v2026.11.1-bwpm
-          picked=""
-          git fetch --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG" 2>&1 | tail -2
-          if git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then picked="$TAG"; fi
-          if [ -z "$picked" ]; then
-            git remote add up https://github.com/bitwarden/android.git 2>/dev/null
-            git fetch --depth=1 up "refs/tags/$TAG" 2>&1 | tail -2
-            if git rev-parse -q --verify FETCH_HEAD > /dev/null; then git tag -f "$TAG" FETCH_HEAD >/dev/null 2>&1; picked="$TAG"; fi
-          fi
-          echo "picked=$picked" >> "$GITHUB_STEP_SUMMARY"
-          if [ -n "$picked" ]; then git checkout -q -f "$picked"; fi
+          git fetch --depth=1 origin refs/tags/v2026.11.1-bwpm:refs/tags/v2026.11.1-bwpm || git fetch --depth=1 https://github.com/bitwarden/android.git refs/tags/v2026.11.1-bwpm
+          git checkout -q -f FETCH_HEAD 2>/dev/null || git checkout -q -f v2026.11.1-bwpm
+          git --no-pager log -1 --format='HEAD=%h'
       - uses: actions/setup-java@v4
-        id: jd
         with:
           distribution: temurin
           java-version: '21'
-      - name: Stub google-services json
-        id: stub
+      - name: Stub
         run: echo '{"project_info":{"project_number":"1","project_id":"bwfork","storage_bucket":"bwfork.appspot.com"},"client":[{"client_info":{"mobilesdk_app_id":"1:1:android:0","android_client_info":{"package_name":"com.x8bit.bitwarden"}},"oauth_client":[],"api_key":[{"current_key":"AIzaSyD000000000000000000000000000000000"}],"services":{"appinvite_service":{"other_platform_oauth_client":[]}}},{"client_info":{"mobilesdk_app_id":"1:1:android:1","android_client_info":{"package_name":"com.x8bit.bitwarden.dev"}},"oauth_client":[],"api_key":[{"current_key":"AIzaSyD000000000000000000000000000000000"}],"services":{"appinvite_service":{"other_platform_oauth_client":[]}}}],"configuration_version":"1"}' > app/google-services.json
       - name: Build
         id: build
         run: |
           set +e
           chmod +x gradlew
-          printf '%s\n' \
-            'beforeSettings { s ->' \
-            '  s.pluginManagement.repositories {' \
-            '    maven { url = "https://maven.aliyun.com/repository/gradle-plugin" }' \
-            '    maven { url = "https://maven.aliyun.com/repository/google" }' \
-            '    maven { url = "https://maven.aliyun.com/repository/public" }' \
-            '  }' \
+          printf '%s\n' 'beforeSettings { s ->' '  s.pluginManagement.repositories {' '    maven { url = "https://maven.aliyun.com/repository/gradle-plugin" }' '    maven { url = "https://maven.aliyun.com/repository/google" }' '    maven { url = "https://maven.aliyun.com/repository/public" }' '  }' '  s.pluginManagement.resolutionStrategy.eachPlugin { d ->' '    def id = d.requested.id.id; def v = d.requested.version' '    println("PLUGINREQ " + id + " " + v)' '    def m = ["com.android.application":"com.android.tools.build:gradle","com.android.library":"com.android.tools.build:gradle","com.android.test":"com.android.tools.build:gradle","com.google.devtools.ksp":"com.google.devtools.ksp:symbol-processing-gradle-plugin","com.google.gms.google-services":"com.google.gms:google-services","com.google.firebase.crashlytics":"com.google.firebase:firebase-crashlytics-gradle","com.google.dagger.hilt.android":"com.google.dagger:hilt-android-gradle-plugin","org.jetbrains.kotlin.android":"org.jetbrains.kotlin:kotlin-gradle-plugin","org.jetbrains.kotlin.jvm":"org.jetbrains.kotlin:kotlin-gradle-plugin","org.jetbrains.kotlin.plugin.serialization":"org.jetbrains.kotlin:kotlin-gradle-plugin","org.jetbrains.kotlin.plugin.parcelize":"org.jetbrains.kotlin:kotlin-gradle-plugin","org.jetbrains.kotlin.plugin.compose":"org.jetbrains.kotlin:compose-compiler-gradle-plugin","com.diffplug.spotless":"com.diffplug.spotless:spotless-plugin-gradle","io.gitlab.arturbosch.detekt":"io.gitlab.arturbosch.detekt:detekt-gradle-plugin"]' '    if (v != null && m.containsKey(id)) { d.useModule(m.get(id) + ":" + v) }' '  }' '}' > /tmp/mirror.gradle
+          ./gradlew -I /tmp/mirror.gradle :app:assembleFdroidDebug --no-daemon --stacktrace > "$RUNNER_TEMP/build.log" 2>&1
+          code=$?
+          echo "code=$code" >> "$GITHUB_STEP_SUMMARY"
+          exit $code
+      - name: Diagnose
+        if: always()
+        run: |
+          { echo "## 诊断"; echo '```'
+            echo "build=${{ steps.build.outcome }}"
+            grep 'PLUGINREQ' "$RUNNER_TEMP/build.log" 2>/dev/null | head -30
+            awk '/FAILURE: Build failed/{f=1} f{print} /^BUILD FAILED|^BUILD SUCCESSFUL/{if(f) exit}' "$RUNNER_TEMP/build.log" 2>/dev/null | head -45
+            grep -n '^e: ' "$RUNNER_TEMP/build.log" 2>/dev/null | head -12
+            ls -1 app/build/outputs/apk/*/*/*.apk 2>/dev/null
+            echo "END-OK"
+            echo '```'; } >> "$GITHUB_STEP_SUMMARY"
