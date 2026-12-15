@@ -3,6 +3,9 @@ on: [workflow_dispatch, push]
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      GITHUB_ACTOR: TCX777
+      GITHUB_TOKEN: ${{ secrets.PKG_TOKEN }}
     steps:
       - uses: actions/checkout@v4
       - name: Pick ref
@@ -22,7 +25,10 @@ jobs:
         run: |
           set +e
           chmod +x gradlew
-          printf '%s\n' 'beforeSettings { s ->' '  s.pluginManagement.repositories {' '    maven { url = "https://maven.aliyun.com/repository/gradle-plugin" }' '    maven { url = "https://maven.aliyun.com/repository/google" }' '    maven { url = "https://maven.aliyun.com/repository/public" }' '    google()' '    mavenCentral()' '  }' '  s.dependencyResolutionManagement.repositories {' '    maven { url = "https://maven.aliyun.com/repository/google" }' '    maven { url = "https://maven.aliyun.com/repository/public" }' '    google()' '    mavenCentral()' '  }' '  s.pluginManagement.resolutionStrategy.eachPlugin { d ->' '    def id = d.requested.id.id; def v = d.requested.version' '    def m = ["com.android.application":"com.android.tools.build:gradle","com.android.library":"com.android.tools.build:gradle","com.android.test":"com.android.tools.build:gradle","androidx.room3":"androidx.room3:room3-gradle-plugin","com.google.devtools.ksp":"com.google.devtools.ksp:symbol-processing-gradle-plugin","com.google.gms.google-services":"com.google.gms:google-services","com.google.firebase.crashlytics":"com.google.firebase:firebase-crashlytics-gradle","com.google.dagger.hilt.android":"com.google.dagger:hilt-android-gradle-plugin","org.jetbrains.kotlin.android":"org.jetbrains.kotlin:kotlin-gradle-plugin","org.jetbrains.kotlin.jvm":"org.jetbrains.kotlin:kotlin-gradle-plugin","org.jetbrains.kotlin.plugin.parcelize":"org.jetbrains.kotlin:kotlin-gradle-plugin","org.jetbrains.kotlin.plugin.serialization":"org.jetbrains.kotlin:kotlin-serialization","org.jetbrains.kotlin.plugin.compose":"org.jetbrains.kotlin:compose-compiler-gradle-plugin","org.jetbrains.kotlinx.kover":"org.jetbrains.kotlinx:kover-gradle-plugin","com.diffplug.spotless":"com.diffplug.spotless:spotless-plugin-gradle","io.gitlab.arturbosch.detekt":"io.gitlab.arturbosch.detekt:detekt-gradle-plugin"]' '    if (v != null && m.containsKey(id)) { d.useModule(m.get(id) + ":" + v); println("MAPPED " + id + " -> " + m.get(id)) } else { println("UNMAPPED " + id + " " + v) }' '  }' '}' > /tmp/mirror.gradle
+          printf 'gpr.user=TCX777\ngpr.key=%s\n' "$GITHUB_TOKEN" >> gradle.properties
+          printf 'gpr.user=TCX777\ngpr.key=%s\n' "$GITHUB_TOKEN" >> ~/.gradle/gradle.properties 2>/dev/null || echo "gpr.user=TCX777
+          gpr.key=$GITHUB_TOKEN" > ~/.gradle/gradle.properties
+          printf '%s\n' 'beforeSettings { s ->' '  s.pluginManagement.repositories {' '    maven { url = "https://maven.aliyun.com/repository/gradle-plugin" }' '    maven { url = "https://maven.aliyun.com/repository/google" }' '    maven { url = "https://maven.aliyun.com/repository/public" }' '    google()' '    mavenCentral()' '  }' '  s.dependencyResolutionManagement.repositories {' '    maven { url = "https://maven.aliyun.com/repository/google" }' '    maven { url = "https://maven.aliyun.com/repository/public" }' '    google()' '    mavenCentral()' '    maven { url = "https://maven.pkg.github.com/bitwarden/sdk"; credentials { username = System.getenv("GITHUB_ACTOR"); password = System.getenv("GITHUB_TOKEN") } }' '  }' '  s.pluginManagement.resolutionStrategy.eachPlugin { d ->' '    def id = d.requested.id.id; def v = d.requested.version' '    def m = ["com.android.application":"com.android.tools.build:gradle","com.android.library":"com.android.tools.build:gradle","com.android.test":"com.android.tools.build:gradle","androidx.room3":"androidx.room3:room3-gradle-plugin","com.google.devtools.ksp":"com.google.devtools.ksp:symbol-processing-gradle-plugin","com.google.gms.google-services":"com.google.gms:google-services","com.google.firebase.crashlytics":"com.google.firebase:firebase-crashlytics-gradle","com.google.dagger.hilt.android":"com.google.dagger:hilt-android-gradle-plugin","org.jetbrains.kotlin.android":"org.jetbrains.kotlin:kotlin-gradle-plugin","org.jetbrains.kotlin.jvm":"org.jetbrains.kotlin:kotlin-gradle-plugin","org.jetbrains.kotlin.plugin.parcelize":"org.jetbrains.kotlin:kotlin-gradle-plugin","org.jetbrains.kotlin.plugin.serialization":"org.jetbrains.kotlin:kotlin-serialization","org.jetbrains.kotlin.plugin.compose":"org.jetbrains.kotlin:compose-compiler-gradle-plugin","org.jetbrains.kotlinx.kover":"org.jetbrains.kotlinx:kover-gradle-plugin","com.diffplug.spotless":"com.diffplug.spotless:spotless-plugin-gradle","io.gitlab.arturbosch.detekt":"io.gitlab.arturbosch.detekt:detekt-gradle-plugin","com.google.protobuf":"com.google.protobuf:protobuf-gradle-plugin"]' '    if (v != null && m.containsKey(id)) { d.useModule(m.get(id) + ":" + v) } else { println("UNMAPPED " + id + " " + v) }' '  }' '}' > /tmp/mirror.gradle
           ./gradlew -I /tmp/mirror.gradle :app:assembleFdroidDebug --no-daemon --stacktrace --write-locks -Dorg.gradle.dependency.verification=off > "$RUNNER_TEMP/build.log" 2>&1
           code=$?
           echo "code=$code" >> "$GITHUB_STEP_SUMMARY"
@@ -35,11 +41,9 @@ jobs:
             echo "build=${{ steps.build.outcome }}"
             echo "任务数=$(grep -c 'Task :' "$RUNNER_TEMP/build.log" 2>/dev/null)"
             echo "--- 未映射插件 ---"
-            grep 'UNMAPPED' "$RUNNER_TEMP/build.log" 2>/dev/null | sort -u | head -12
-            echo "--- 已映射 ---"
-            grep 'MAPPED' "$RUNNER_TEMP/build.log" 2>/dev/null | sort -u | head -16
+            grep 'UNMAPPED' "$RUNNER_TEMP/build.log" 2>/dev/null | sort -u | head -8
             echo "=== 错误树 ==="
-            awk '/FAILURE: Build failed/{f=1} f{print} /^BUILD FAILED/{if(f) exit}' "$RUNNER_TEMP/build.log" 2>/dev/null | grep -v '^\s*at ' | head -28 | fold -w 88
+            awk '/FAILURE: Build failed/{f=1} f{print} /^BUILD FAILED/{if(f) exit}' "$RUNNER_TEMP/build.log" 2>/dev/null | grep -v '^\s*at ' | head -26 | fold -w 88
             echo "=== 日志末尾 ==="
             tail -c 700 "$RUNNER_TEMP/build.log" 2>/dev/null | fold -w 88
             echo "=== apk ==="
