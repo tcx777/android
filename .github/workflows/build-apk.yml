@@ -1,51 +1,22 @@
 name: build-apk
-
-on:
-  workflow_dispatch:
-  push:
-    branches: [ main ]
-
+on: [workflow_dispatch, push]
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Accept licenses and install SDK 37
-        run: |
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platforms;android-37" "build-tools;37.0.0" || true
-
-      - name: Remove Google-only plugins
-        run: |
-          sed -i '/alias(libs.plugins.google.services)/d' app/build.gradle.kts
-          sed -i '/alias(libs.plugins.crashlytics)/d' app/build.gradle.kts
-
-      - name: Build APK
+      - uses: android-actions/setup-android@v3
+      - name: Stub google-services json
+        run: echo '{"project_info":{"project_number":"1","project_id":"bwfork","storage_bucket":"bwfork.appspot.com"},"client":[{"client_info":{"mobilesdk_app_id":"1:1:android:0","android_client_info":{"package_name":"com.x8bit.bitwarden"}},"oauth_client":[],"api_key":[{"current_key":"AIzaSyD000000000000000000000000000000000"}],"services":{"appinvite_service":{"other_platform_oauth_client":[]}}},{"client_info":{"mobilesdk_app_id":"1:1:android:1","android_client_info":{"package_name":"com.x8bit.bitwarden.dev"}},"oauth_client":[],"api_key":[{"current_key":"AIzaSyD000000000000000000000000000000000"}],"services":{"appinvite_service":{"other_platform_oauth_client":[]}}}],"configuration_version":"1"}' > app/google-services.json
+      - name: Build
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleFdroidDebug --no-daemon --stacktrace
-
-      - name: Collect APK
-        if: always()
-        run: |
-          mkdir -p out
-          find app/build/outputs -name '*.apk' -exec cp {} out/ \; || true
-          ls -la out || true
-
-      - name: Upload APK
-        if: always()
-        uses: actions/upload-artifact@v4
+          ./gradlew :app:assembleFdroidDebug --no-daemon --stacktrace 2>&1 | tail -60
+      - uses: actions/upload-artifact@v4
         with:
           name: apk
-          path: out/
-          if-no-files-found: warn
+          path: app/build/outputs/apk/**/*.apk
