@@ -6,6 +6,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         id: co
+        with:
+          ref: v2026.11.1-bwpm
       - uses: actions/setup-java@v4
         id: jd
         with:
@@ -38,12 +40,13 @@ jobs:
             echo "## 诊断"
             echo '```'
             echo "build=${{ steps.build.outcome }}"
+            echo "--- ref ---"
+            git describe --tags --always 2>/dev/null || echo "(无)"
+            grep -E '^(ksp|kotlin|androidGradlePlugin|bitwardenSdk) ' gradle/libs.versions.toml 2>/dev/null || echo "(读不到 toml)"
             echo "--- apk 文件 ---"
             ls -1 app/build/outputs/apk/*/*/*.apk 2>/dev/null || echo "(无)"
-            echo "--- log size ---"
-            wc -c < "$RUNNER_TEMP/build.log" 2>/dev/null || echo "0"
             echo "--- head ---"
-            head -c 4000 "$RUNNER_TEMP/build.log" 2>/dev/null || echo "(无)"
+            head -c 3000 "$RUNNER_TEMP/build.log" 2>/dev/null || echo "(无)"
             echo "--- tail ---"
             tail -c 3000 "$RUNNER_TEMP/build.log" 2>/dev/null || echo "(无)"
             echo '```'
