@@ -21,7 +21,7 @@ jobs:
         run: |
           set +e
           chmod +x gradlew
-          printf '%s\n' 'beforeSettings { s ->' '  s.pluginManagement.repositories {' '    maven { url = "https://maven.aliyun.com/repository/gradle-plugin" }' '    maven { url = "https://maven.aliyun.com/repository/google" }' '    maven { url = "https://maven.aliyun.com/repository/public" }' '  }' '  s.pluginManagement.resolutionStrategy.eachPlugin { d ->' '    def id = d.requested.id.id; def v = d.requested.version' '    println("PLUGINREQ " + id + " " + v)' '    def m = ["com.android.application":"com.android.tools.build:gradle","com.android.library":"com.android.tools.build:gradle","com.android.test":"com.android.tools.build:gradle","com.google.devtools.ksp":"com.google.devtools.ksp:symbol-processing-gradle-plugin","com.google.gms.google-services":"com.google.gms:google-services","com.google.firebase.crashlytics":"com.google.firebase:firebase-crashlytics-gradle","com.google.dagger.hilt.android":"com.google.dagger:hilt-android-gradle-plugin","org.jetbrains.kotlin.android":"org.jetbrains.kotlin:kotlin-gradle-plugin","org.jetbrains.kotlin.jvm":"org.jetbrains.kotlin:kotlin-gradle-plugin","org.jetbrains.kotlin.plugin.serialization":"org.jetbrains.kotlin:kotlin-gradle-plugin","org.jetbrains.kotlin.plugin.parcelize":"org.jetbrains.kotlin:kotlin-gradle-plugin","org.jetbrains.kotlin.plugin.compose":"org.jetbrains.kotlin:compose-compiler-gradle-plugin","com.diffplug.spotless":"com.diffplug.spotless:spotless-plugin-gradle","io.gitlab.arturbosch.detekt":"io.gitlab.arturbosch.detekt:detekt-gradle-plugin"]' '    if (v != null && m.containsKey(id)) { d.useModule(m.get(id) + ":" + v) }' '  }' '}' > /tmp/mirror.gradle
+          printf '%s\n' 'beforeSettings { s ->' '  s.pluginManagement.repositories {' '    maven { url = "https://maven.aliyun.com/repository/gradle-plugin" }' '    maven { url = "https://maven.aliyun.com/repository/google" }' '    maven { url = "https://maven.aliyun.com/repository/public" }' '    google()' '    mavenCentral()' '  }' '  s.dependencyResolutionManagement.repositories {' '    maven { url = "https://maven.aliyun.com/repository/google" }' '    maven { url = "https://maven.aliyun.com/repository/public" }' '    google()' '    mavenCentral()' '  }' '  s.pluginManagement.resolutionStrategy.eachPlugin { d ->' '    def id = d.requested.id.id; def v = d.requested.version' '    println("PLUGINREQ " + id + " " + v)' '    def m = ["com.android.application":"com.android.tools.build:gradle","com.android.library":"com.android.tools.build:gradle","com.android.test":"com.android.tools.build:gradle","com.google.devtools.ksp":"com.google.devtools.ksp:symbol-processing-gradle-plugin","com.google.gms.google-services":"com.google.gms:google-services","com.google.firebase.crashlytics":"com.google.firebase:firebase-crashlytics-gradle","com.google.dagger.hilt.android":"com.google.dagger:hilt-android-gradle-plugin","org.jetbrains.kotlin.android":"org.jetbrains.kotlin:kotlin-gradle-plugin","org.jetbrains.kotlin.jvm":"org.jetbrains.kotlin:kotlin-gradle-plugin","org.jetbrains.kotlin.plugin.serialization":"org.jetbrains.kotlin:kotlin-gradle-plugin","org.jetbrains.kotlin.plugin.parcelize":"org.jetbrains.kotlin:kotlin-gradle-plugin","org.jetbrains.kotlin.plugin.compose":"org.jetbrains.kotlin:compose-compiler-gradle-plugin","com.diffplug.spotless":"com.diffplug.spotless:spotless-plugin-gradle","io.gitlab.arturbosch.detekt":"io.gitlab.arturbosch.detekt:detekt-gradle-plugin"]' '    if (v != null && m.containsKey(id)) { d.useModule(m.get(id) + ":" + v) }' '  }' '}' > /tmp/mirror.gradle
           ./gradlew -I /tmp/mirror.gradle :app:assembleFdroidDebug --no-daemon --stacktrace > "$RUNNER_TEMP/build.log" 2>&1
           code=$?
           echo "code=$code" >> "$GITHUB_STEP_SUMMARY"
@@ -31,9 +31,10 @@ jobs:
         run: |
           { echo "## 诊断"; echo '```'
             echo "build=${{ steps.build.outcome }}"
-            grep 'PLUGINREQ' "$RUNNER_TEMP/build.log" 2>/dev/null | head -30
-            awk '/FAILURE: Build failed/{f=1} f{print} /^BUILD FAILED|^BUILD SUCCESSFUL/{if(f) exit}' "$RUNNER_TEMP/build.log" 2>/dev/null | head -45
-            grep -n '^e: ' "$RUNNER_TEMP/build.log" 2>/dev/null | head -12
-            ls -1 app/build/outputs/apk/*/*/*.apk 2>/dev/null
+            grep 'PLUGINREQ' "$RUNNER_TEMP/build.log" 2>/dev/null | head -20
+            echo "=== 错误树 ==="
+            awk '/FAILURE: Build failed/{f=1} f{print} /^BUILD FAILED/{if(f) exit}' "$RUNNER_TEMP/build.log" 2>/dev/null | head -90 | fold -w 88
+            echo "=== Could not find ==="
+            grep 'Could not find' "$RUNNER_TEMP/build.log" 2>/dev/null | head -10 | fold -w 88
             echo "END-OK"
             echo '```'; } >> "$GITHUB_STEP_SUMMARY"
