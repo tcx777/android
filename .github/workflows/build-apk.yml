@@ -20,8 +20,18 @@ jobs:
         run: |
           chmod +x gradlew
           set +e
-          ./gradlew :app:assembleFdroidDebug --no-daemon --stacktrace > "$RUNNER_TEMP/build.log" 2>&1
-          code=$?
+          printf 'systemProp.org.gradle.internal.repository.max.retries=6\nsystemProp.org.gradle.internal.repository.initial.backoff=1500\n' >> gradle.properties
+          code=1
+          for i in 1 2 3; do
+            echo "=== attempt $i ==="
+            if ./gradlew :app:assembleFdroidDebug --no-daemon --stacktrace > "$RUNNER_TEMP/build.log" 2>&1; then
+              code=0
+              break
+            fi
+            code=$?
+            echo "attempt $i failed, sleeping"
+            sleep 30
+          done
           tail -c 8000 "$RUNNER_TEMP/build.log" > "$RUNNER_TEMP/tail.log"
           exit $code
       - name: Diagnose
@@ -30,13 +40,11 @@ jobs:
           {
             echo "## 诊断"
             echo '```'
-            echo "checkout=${{ steps.co.outcome }}"
-            echo "java=${{ steps.jd.outcome }}"
-            echo "stub=${{ steps.stub.outcome }}"
             echo "build=${{ steps.build.outcome }}"
-            echo "SDK=$ANDROID_SDK_ROOT"
-            java -version 2>&1 | head -1
             echo "--- build tail ---"
-            cat "$RUNNER_TEMP/tail.log" 2>/dev/null || echo "(无：没走到编译)"
+            cat "$RUNNER_TEMP/tail.log" 2>/dev/null || echo "(无)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Mark failed
+        if: steps.build.outcome == 'failure'
+        run: exit 1
