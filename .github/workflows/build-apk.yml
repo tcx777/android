@@ -41,32 +41,3 @@ jobs:
             '    maven { url = "https://maven.aliyun.com/repository/google" }' \
             '    maven { url = "https://maven.aliyun.com/repository/public" }' \
             '  }' \
-            '  s.pluginManagement.resolutionStrategy.eachPlugin { d ->' \
-            '    if (d.requested.id.id == "com.google.devtools.ksp") {' \
-            '      d.useModule("com.google.devtools.ksp:symbol-processing-gradle-plugin:" + d.requested.version)' \
-            '    }' \
-            '  }' \
-            '}' \
-            > /tmp/mirror.gradle
-          printf 'systemProp.org.gradle.internal.repository.max.retries=6\nsystemProp.org.gradle.internal.repository.initial.backoff=1500\n' >> gradle.properties
-          ./gradlew -I /tmp/mirror.gradle :app:assembleFdroidDebug --no-daemon --stacktrace --info > "$RUNNER_TEMP/build.log" 2>&1
-          code=$?
-          echo "code=$code" >> "$GITHUB_STEP_SUMMARY"
-          exit $code
-      - name: Diagnose
-        if: always()
-        run: |
-          {
-            echo "## 诊断"
-            echo '```'
-            echo "build=${{ steps.build.outcome }}"
-            echo "--- FAILURE 段 ---"
-            awk '/FAILURE: Build failed with an exception/{f=1} f{print} /^BUILD FAILED|^BUILD SUCCESSFUL/{if(f) exit}' "$RUNNER_TEMP/build.log" 2>/dev/null | head -80 || echo "(无)"
-            echo "--- Caused by ---"
-            grep -n 'Caused by' "$RUNNER_TEMP/build.log" 2>/dev/null | head -8 || echo "(无)"
-            echo "--- Kotlin 错误 ---"
-            grep -n '^e: ' "$RUNNER_TEMP/build.log" 2>/dev/null | head -12 || echo "(无)"
-            echo "--- apk ---"
-            ls -1 app/build/outputs/apk/*/*/*.apk 2>/dev/null || echo "(无)"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
