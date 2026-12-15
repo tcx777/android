@@ -13,75 +13,33 @@ jobs:
           SHA=9468d84039b8d49c42157436cbbe8073e07365cc
           TAG=v2026.11.1-bwpm
           picked=""
-          echo "start HEAD: $(git rev-parse HEAD)"
-          echo "--- try 1: fork tag ---"
-          git fetch --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG" 2>&1 | tail -3
+          git fetch --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG" 2>&1 | tail -2
           if git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then picked="$TAG"; fi
-          echo "--- try 2: upstream tag ---"
           if [ -z "$picked" ]; then
             git remote add up https://github.com/bitwarden/android.git 2>/dev/null
-            git fetch --depth=1 up "refs/tags/$TAG" 2>&1 | tail -3
-            if git rev-parse -q --verify FETCH_HEAD > /dev/null; then
-              git tag -f "$TAG" FETCH_HEAD > /dev/null 2>&1
-              picked="$TAG"
-            fi
+            git fetch --depth=1 up "refs/tags/$TAG" 2>&1 | tail -2
+            if git rev-parse -q --verify FETCH_HEAD > /dev/null; then git tag -f "$TAG" FETCH_HEAD >/dev/null 2>&1; picked="$TAG"; fi
           fi
-          echo "--- try 3: raw sha ---"
           if [ -z "$picked" ]; then
-            git fetch --depth=1 origin "$SHA" 2>&1 | tail -3
-            if git rev-parse -q --verify FETCH_HEAD > /dev/null; then
-              git tag -f "$TAG" FETCH_HEAD > /dev/null 2>&1
-              picked="$TAG"
-            fi
+            git fetch --depth=1 origin "$SHA" 2>&1 | tail -2
+            if git rev-parse -q --verify FETCH_HEAD > /dev/null; then git tag -f "$TAG" FETCH_HEAD >/dev/null 2>&1; picked="$TAG"; fi
           fi
           echo "picked=$picked"
-          if [ -n "$picked" ]; then
-            git checkout -q -f "$picked"
-          else
-            echo "FALLBACK: 留在默认分支，构建可能因 KSP 版本失败"
-          fi
-          git --no-pager log -1 --format='HEAD=%H%nSUBJECT=%s'
-          echo "ksp: $(grep -E '^ksp ' gradle/libs.versions.toml 2>/dev/null || echo 无)"
-      - uses: actions/setup-java@v4
-        id: jd
-        with:
-          distribution: temurin
-          java-version: '21'
-      - name: Stub google-services json
-        id: stub
-        run: echo '{"project_info":{"project_number":"1","project_id":"bwfork","storage_bucket":"bwfork.appspot.com"},"client":[{"client_info":{"mobilesdk_app_id":"1:1:android:0","android_client_info":{"package_name":"com.x8bit.bitwarden"}},"oauth_client":[],"api_key":[{"current_key":"AIzaSyD000000000000000000000000000000000"}],"services":{"appinvite_service":{"other_platform_oauth_client":[]}}},{"client_info":{"mobilesdk_app_id":"1:1:android:1","android_client_info":{"package_name":"com.x8bit.bitwarden.dev"}},"oauth_client":[],"api_key":[{"current_key":"AIzaSyD000000000000000000000000000000000"}],"services":{"appinvite_service":{"other_platform_oauth_client":[]}}}],"configuration_version":"1"}' > app/google-services.json
-      - name: Build
-        id: build
+          if [ -n "$picked" ]; then git checkout -q -f "$picked"; fi
+          git --no-pager log -1 --format='HEAD=%H'
+          echo "ksp=$(grep -E '^ksp ' gradle/libs.versions.toml 2>/dev/null | head -1)"
+      - name: Net probe
+        id: net
         run: |
           set +e
-          chmod +x gradlew
-          printf 'systemProp.org.gradle.internal.repository.max.retries=6\nsystemProp.org.gradle.internal.repository.initial.backoff=1500\n' >> gradle.properties
-          printf 'beforeSettings { s ->\n  s.pluginManagement.repositories {\n    maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }\n  }\n  s.dependencyResolutionManagement.repositories {\n    maven { url = uri("https://maven.aliyun.com/repository/google") }\n    maven { url = uri("https://maven.aliyun.com/repository/public") }\n  }\n}\nallprojects { p ->\n  try {\n    p.buildscript.repositories {\n      maven { url = uri("https://maven.aliyun.com/repository/google") }\n      maven { url = uri("https://maven.aliyun.com/repository/public") }\n    }\n  } catch (Throwable ignored) {}\n}\n' > /tmp/mirror.gradle || true
-          code=1
-          for i in 1 2 3; do
-            echo "=== attempt $i ==="
-            ./gradlew -I /tmp/mirror.gradle :app:assembleFdroidDebug --no-daemon --stacktrace > "$RUNNER_TEMP/build.log" 2>&1
-            code=$?
-            if [ $code -eq 0 ]; then break; fi
-            sleep 20
-          done
-          tail -c 8000 "$RUNNER_TEMP/build.log" > "$RUNNER_TEMP/tail.log" 2>/dev/null || true
-          exit $code
-      - name: Diagnose
-        if: always()
-        run: |
-          {
-            echo "## 诊断"
-            echo '```'
-            echo "build=${{ steps.build.outcome }}"
-            echo "--- ref ---"
-            git --no-pager log -1 --format='HEAD=%H' 2>/dev/null || echo "(无)"
-            grep -E '^(ksp|kotlin|androidGradlePlugin|bitwardenSdk) ' gradle/libs.versions.toml 2>/dev/null || echo "(读不到 toml)"
-            echo "--- apk 文件 ---"
-            ls -1 app/build/outputs/apk/*/*/*.apk 2>/dev/null || echo "(无)"
-            echo "--- head ---"
-            head -c 3000 "$RUNNER_TEMP/build.log" 2>/dev/null || echo "(无)"
-            echo "--- tail ---"
-            tail -c 3000 "$RUNNER_TEMP/build.log" 2>/dev/null || echo "(无)"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          G=https://maven.aliyun.com/repository/gradle-plugin/com/google/devtools/ksp/com.google.devtools.ksp.gradle.plugin/2.3.12/com.google.devtools.ksp.gradle.plugin-2.3.12.pom
+          P=https://maven.aliyun.com/repository/public/com/google/devtools/ksp/symbol-processing-gradle-plugin/2.3.12/symbol-processing-gradle-plugin-2.3.12.pom
+          T=https://mirrors.cloud.tencent.com/nexus/repository/maven-public/com/google/devtools/ksp/symbol-processing-gradle-plugin/2.3.12/symbol-processing-gradle-plugin-2.3.12.pom
+          C=https://repo1.maven.org/maven2/com/google/devtools/ksp/symbol-processing-gradle-plugin/2.3.12/symbol-processing-gradle-plugin-2.3.12.pom
+          O=https://plugins.gradle.org/m2/com/google/devtools/ksp/com.google.devtools.ksp.gradle.plugin/2.3.12/com.google.devtools.ksp.gradle.plugin-2.3.12.pom
+          A=https://maven.aliyun.com/repository/google/com/android/tools/build/gradle/9.4.1/gradle-9.4.1.pom
+          for u in "$G" "$P" "$T" "$C" "$O" "$A"; do
+            code=$(curl -sS -m 15 -o /tmp/body -w '%{http_code}' "$u" 2>/tmp/err)
+            echo "$code  ${u:0:80}"
+            echo "    body: $(head -c 100 /tmp/body 2>/dev/null | tr -d '\n')"
+            echo "    err : $(head -c 100 /tmp/err 2>/dev/null | tr -d '\n')"
