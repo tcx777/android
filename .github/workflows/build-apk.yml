@@ -6,19 +6,27 @@ jobs:
     steps:
       - name: Probe
         run: |
-          P=com/google/devtools/ksp
-          F=symbol-processing-gradle-plugin/2.3.12/symbol-processing-gradle-plugin-2.3.12.pom
-          for base in \
-            https://maven.aliyun.com/repository/public \
-            https://maven.aliyun.com/repository/gradle-plugin \
-            https://mirrors.cloud.tencent.com/nexus/repository/maven-public \
-            https://repo1.maven.org/maven2 \
-            https://plugins.gradle.org/m2 ; do
-            code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' "$base/$P/$F")
-            echo "$code  $base"
-          done
-          echo "--- AGP ---"
-          echo "$(curl -sS -m 20 -o /dev/null -w '%{http_code}' https://maven.aliyun.com/repository/google/com/android/tools/build/gradle/9.4.1/gradle-9.4.1.pom)  aliyun-google"
-          echo "$(curl -sS -m 20 -o /dev/null -w '%{http_code}' https://dl.google.com/dl/android/maven2/com/android/tools/build/gradle/9.4.1/gradle-9.4.1.pom)  dl.google.com"
-          echo "--- env ---"
-          java -version 2>&1 | head -2
+          {
+            echo "## 探针结果"
+            echo '```'
+            P=com/google/devtools/ksp
+            F=symbol-processing-gradle-plugin/2.3.12/symbol-processing-gradle-plugin-2.3.12.pom
+            for base in \
+              https://maven.aliyun.com/repository/public \
+              https://maven.aliyun.com/repository/gradle-plugin \
+              https://mirrors.cloud.tencent.com/nexus/repository/maven-public \
+              https://repo1.maven.org/maven2 \
+              https://plugins.gradle.org/m2 ; do
+              code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' "$base/$P/$F" 2>&1)
+              echo "ksp  $code  $base"
+            done
+            code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' https://maven.aliyun.com/repository/google/com/android/tools/build/gradle/9.4.1/gradle-9.4.1.pom 2>&1)
+            echo "agp  $code  aliyun-google"
+            code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' https://dl.google.com/dl/android/maven2/com/android/tools/build/gradle/9.4.1/gradle-9.4.1.pom 2>&1)
+            echo "agp  $code  dl.google.com"
+            echo "--- java ---"
+            java -version 2>&1 | head -2
+            echo "--- 代理环境变量 ---"
+            env | grep -iE 'proxy|no_proxy' || echo "(无)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
