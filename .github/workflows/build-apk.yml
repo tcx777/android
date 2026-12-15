@@ -4,8 +4,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     env:
-      GITHUB_ACTOR: TCX777
-      GITHUB_TOKEN: ${{ secrets.PKG_TOKEN }}
+      BW_TOKEN: ${{ secrets.PKG_TOKEN }}
+      BW_ACTOR: ${{ github.actor }}
     steps:
       - uses: actions/checkout@v4
       - name: Pick ref
@@ -20,12 +20,12 @@ jobs:
           U=https://maven.pkg.github.com/bitwarden/sdk/com/bitwarden/sdk-android/4.0.0-9737-d9119f7a/sdk-android-4.0.0-9737-d9119f7a.pom
           M=https://maven.pkg.github.com/bitwarden/sdk/com/bitwarden/sdk-android/maven-metadata.xml
           { echo "## 凭据探针"
-            echo "token_len=${#GITHUB_TOKEN}"
-            echo "actor=$GITHUB_ACTOR"
+            echo "token_len=${#BW_TOKEN}"
+            echo "actor=$BW_ACTOR"
             echo "noauth=$(curl -sS -o /dev/null -w '%{http_code}' -m 20 "$U")"
-            echo "auth_pom=$(curl -sS -u "$GITHUB_ACTOR:$GITHUB_TOKEN" -o /dev/null -w '%{http_code}' -m 20 "$U")"
-            echo "auth_meta=$(curl -sS -u "$GITHUB_ACTOR:$GITHUB_TOKEN" -o /dev/null -w '%{http_code}' -m 20 "$M")"
-            echo "auth_meta_body=$(curl -sS -u "$GITHUB_ACTOR:$GITHUB_TOKEN" -m 20 "$M" 2>&1 | head -c 300)"
+            echo "auth_pom=$(curl -sS -u "$BW_ACTOR:$BW_TOKEN" -o /dev/null -w '%{http_code}' -m 20 "$U")"
+            echo "auth_meta=$(curl -sS -u "$BW_ACTOR:$BW_TOKEN" -o /dev/null -w '%{http_code}' -m 20 "$M")"
+            echo "auth_pom_head=$(curl -sS -u "$BW_ACTOR:$BW_TOKEN" -m 20 "$U" 2>&1 | head -c 200)"
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/setup-java@v4
         with:
@@ -38,24 +38,7 @@ jobs:
         run: |
           set +e
           chmod +x gradlew
-          printf 'gpr.user=%s\ngpr.key=%s\n' "$GITHUB_ACTOR" "$GITHUB_TOKEN" >> gradle.properties
-          mkdir -p ~/.gradle && printf 'gpr.user=%s\ngpr.key=%s\n' "$GITHUB_ACTOR" "$GITHUB_TOKEN" >> ~/.gradle/gradle.properties
-          printf '%s\n' 'beforeSettings { s ->' '  s.pluginManagement.repositories {' '    maven { url = "https://maven.aliyun.com/repository/gradle-plugin" }' '    maven { url = "https://maven.aliyun.com/repository/google" }' '    maven { url = "https://maven.aliyun.com/repository/public" }' '    google()' '    mavenCentral()' '  }' '  s.dependencyResolutionManagement.repositories {' '    maven { url = "https://maven.aliyun.com/repository/google" }' '    maven { url = "https://maven.aliyun.com/repository/public" }' '    google()' '    mavenCentral()' '    maven { url = "https://maven.pkg.github.com/bitwarden/sdk"; credentials { username = System.getenv("GITHUB_ACTOR"); password = System.getenv("GITHUB_TOKEN") } }' '  }' '  s.pluginManagement.resolutionStrategy.eachPlugin { d ->' '    def id = d.requested.id.id; def v = d.requested.version' '    def m = ["com.android.application":"com.android.tools.build:gradle","com.android.library":"com.android.tools.build:gradle","com.android.test":"com.android.tools.build:gradle","androidx.room3":"androidx.room3:room3-gradle-plugin","com.google.devtools.ksp":"com.google.devtools.ksp:symbol-processing-gradle-plugin","com.google.gms.google-services":"com.google.gms:google-services","com.google.firebase.crashlytics":"com.google.firebase:firebase-crashlytics-gradle","com.google.dagger.hilt.android":"com.google.dagger:hilt-android-gradle-plugin","org.jetbrains.kotlin.android":"org.jetbrains.kotlin:kotlin-gradle-plugin","org.jetbrains.kotlin.jvm":"org.jetbrains.kotlin:kotlin-gradle-plugin","org.jetbrains.kotlin.plugin.parcelize":"org.jetbrains.kotlin:kotlin-gradle-plugin","org.jetbrains.kotlin.plugin.serialization":"org.jetbrains.kotlin:kotlin-serialization","org.jetbrains.kotlin.plugin.compose":"org.jetbrains.kotlin:compose-compiler-gradle-plugin","org.jetbrains.kotlinx.kover":"org.jetbrains.kotlinx:kover-gradle-plugin","com.diffplug.spotless":"com.diffplug.spotless:spotless-plugin-gradle","io.gitlab.arturbosch.detekt":"io.gitlab.arturbosch.detekt:detekt-gradle-plugin","com.google.protobuf":"com.google.protobuf:protobuf-gradle-plugin"]' '    if (v != null && m.containsKey(id)) { d.useModule(m.get(id) + ":" + v) } else { println("UNMAPPED " + id + " " + v) }' '  }' '}' > /tmp/mirror.gradle
-          ./gradlew -I /tmp/mirror.gradle :app:assembleFdroidDebug --no-daemon --stacktrace --write-locks -Dorg.gradle.dependency.verification=off > "$RUNNER_TEMP/build.log" 2>&1
-          code=$?
-          echo "code=$code" >> "$GITHUB_STEP_SUMMARY"
-          exit $code
-      - name: Diagnose
-        if: always()
-        run: |
-          set +e
-          { echo "## 诊断"; echo '```'
-            echo "build=${{ steps.build.outcome }}"
-            echo "任务数=$(grep -c 'Task :' "$RUNNER_TEMP/build.log" 2>/dev/null)"
-            echo "=== 错误树 ==="
-            awk '/FAILURE: Build failed/{f=1} f{print} /^BUILD FAILED/{if(f) exit}' "$RUNNER_TEMP/build.log" 2>/dev/null | grep -v '^\s*at ' | head -20 | fold -w 88
-            echo "=== apk ==="
-            ls -1 app/build/outputs/apk/*/*/*.apk 2>/dev/null || echo "(无)"
-            echo "END-OK"
-            echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          exit 0
+          export GITHUB_ACTOR="$BW_ACTOR"
+          export GITHUB_TOKEN="$BW_TOKEN"
+          printf 'gpr.user=%s\ngpr.key=%s\n' "$BW_ACTOR" "$BW_TOKEN" >> gradle.properties
+          mkdir -p ~/.gradle && printf 'gpr.user=%s\ngpr.key=%s\n' "$BW_ACTOR" "$BW_TOKEN" >> ~/.gradle/gradle.properties
