@@ -8,37 +8,16 @@ jobs:
       BW_ACTOR: ${{ github.actor }}
     steps:
       - uses: actions/checkout@v4
-      - name: Pick ref
+      - name: Prep
         run: |
           set +e
+          cp .github/b.sh /tmp/b.sh
           git fetch --depth=1 origin refs/tags/v2026.11.1-bwpm:refs/tags/v2026.11.1-bwpm || git fetch --depth=1 https://github.com/bitwarden/android.git refs/tags/v2026.11.1-bwpm
           git checkout -q -f FETCH_HEAD 2>/dev/null || git checkout -q -f v2026.11.1-bwpm
-          git --no-pager log -1 --format='HEAD=%h'
-      - name: Cred probe
-        run: |
-          set +e
-          U=https://maven.pkg.github.com/bitwarden/sdk/com/bitwarden/sdk-android/4.0.0-9737-d9119f7a/sdk-android-4.0.0-9737-d9119f7a.pom
-          M=https://maven.pkg.github.com/bitwarden/sdk/com/bitwarden/sdk-android/maven-metadata.xml
-          { echo "## 凭据探针"
-            echo "token_len=${#BW_TOKEN}"
-            echo "actor=$BW_ACTOR"
-            echo "noauth=$(curl -sS -o /dev/null -w '%{http_code}' -m 20 "$U")"
-            echo "auth_pom=$(curl -sS -u "$BW_ACTOR:$BW_TOKEN" -o /dev/null -w '%{http_code}' -m 20 "$U")"
-            echo "auth_meta=$(curl -sS -u "$BW_ACTOR:$BW_TOKEN" -o /dev/null -w '%{http_code}' -m 20 "$M")"
-            echo "auth_pom_head=$(curl -sS -u "$BW_ACTOR:$BW_TOKEN" -m 20 "$U" 2>&1 | head -c 200)"
-          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
-      - name: Stub
-        run: echo '{"project_info":{"project_number":"1","project_id":"bwfork","storage_bucket":"bwfork.appspot.com"},"client":[{"client_info":{"mobilesdk_app_id":"1:1:android:0","android_client_info":{"package_name":"com.x8bit.bitwarden"}},"oauth_client":[],"api_key":[{"current_key":"AIzaSyD000000000000000000000000000000000"}],"services":{"appinvite_service":{"other_platform_oauth_client":[]}}},{"client_info":{"mobilesdk_app_id":"1:1:android:1","android_client_info":{"package_name":"com.x8bit.bitwarden.dev"}},"oauth_client":[],"api_key":[{"current_key":"AIzaSyD000000000000000000000000000000000"}],"services":{"appinvite_service":{"other_platform_oauth_client":[]}}}],"configuration_version":"1"}' > app/google-services.json
       - name: Build
         id: build
-        run: |
-          set +e
-          chmod +x gradlew
-          export GITHUB_ACTOR="$BW_ACTOR"
-          export GITHUB_TOKEN="$BW_TOKEN"
-          printf 'gpr.user=%s\ngpr.key=%s\n' "$BW_ACTOR" "$BW_TOKEN" >> gradle.properties
-          mkdir -p ~/.gradle && printf 'gpr.user=%s\ngpr.key=%s\n' "$BW_ACTOR" "$BW_TOKEN" >> ~/.gradle/gradle.properties
+        run: bash /tmp/b.sh
