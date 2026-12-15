@@ -16,21 +16,17 @@ jobs:
         run: echo '{"project_info":{"project_number":"1","project_id":"bwfork","storage_bucket":"bwfork.appspot.com"},"client":[{"client_info":{"mobilesdk_app_id":"1:1:android:0","android_client_info":{"package_name":"com.x8bit.bitwarden"}},"oauth_client":[],"api_key":[{"current_key":"AIzaSyD000000000000000000000000000000000"}],"services":{"appinvite_service":{"other_platform_oauth_client":[]}}},{"client_info":{"mobilesdk_app_id":"1:1:android:1","android_client_info":{"package_name":"com.x8bit.bitwarden.dev"}},"oauth_client":[],"api_key":[{"current_key":"AIzaSyD000000000000000000000000000000000"}],"services":{"appinvite_service":{"other_platform_oauth_client":[]}}}],"configuration_version":"1"}' > app/google-services.json
       - name: Build
         id: build
-        continue-on-error: true
         run: |
           chmod +x gradlew
-          set +e
           printf 'systemProp.org.gradle.internal.repository.max.retries=6\nsystemProp.org.gradle.internal.repository.initial.backoff=1500\n' >> gradle.properties
+          printf 'beforeSettings { s ->\n  s.pluginManagement.repositories {\n    maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }\n  }\n  s.dependencyResolutionManagement.repositories {\n    maven { url = uri("https://maven.aliyun.com/repository/google") }\n    maven { url = uri("https://maven.aliyun.com/repository/public") }\n  }\n}\nallprojects { p ->\n  try {\n    p.buildscript.repositories {\n      maven { url = uri("https://maven.aliyun.com/repository/google") }\n      maven { url = uri("https://maven.aliyun.com/repository/public") }\n    }\n  } catch (Throwable ignored) {}\n}\n' > /tmp/mirror.gradle
           code=1
           for i in 1 2 3; do
             echo "=== attempt $i ==="
-            if ./gradlew :app:assembleFdroidDebug --no-daemon --stacktrace > "$RUNNER_TEMP/build.log" 2>&1; then
-              code=0
-              break
-            fi
+            ./gradlew -I /tmp/mirror.gradle :app:assembleFdroidDebug --no-daemon --stacktrace > "$RUNNER_TEMP/build.log" 2>&1
             code=$?
-            echo "attempt $i failed, sleeping"
-            sleep 30
+            if [ $code -eq 0 ]; then break; fi
+            sleep 20
           done
           tail -c 8000 "$RUNNER_TEMP/build.log" > "$RUNNER_TEMP/tail.log"
           exit $code
@@ -41,10 +37,9 @@ jobs:
             echo "## 诊断"
             echo '```'
             echo "build=${{ steps.build.outcome }}"
+            echo "--- apk 文件 ---"
+            find app/build/outputs -name '*.apk' 2>/dev/null || echo "(无)"
             echo "--- build tail ---"
             cat "$RUNNER_TEMP/tail.log" 2>/dev/null || echo "(无)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Mark failed
-        if: steps.build.outcome == 'failure'
-        run: exit 1
