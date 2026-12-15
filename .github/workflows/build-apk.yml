@@ -17,9 +17,10 @@ jobs:
       - name: Build
         id: build
         run: |
+          set +e
           chmod +x gradlew
           printf 'systemProp.org.gradle.internal.repository.max.retries=6\nsystemProp.org.gradle.internal.repository.initial.backoff=1500\n' >> gradle.properties
-          printf 'beforeSettings { s ->\n  s.pluginManagement.repositories {\n    maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }\n  }\n  s.dependencyResolutionManagement.repositories {\n    maven { url = uri("https://maven.aliyun.com/repository/google") }\n    maven { url = uri("https://maven.aliyun.com/repository/public") }\n  }\n}\nallprojects { p ->\n  try {\n    p.buildscript.repositories {\n      maven { url = uri("https://maven.aliyun.com/repository/google") }\n      maven { url = uri("https://maven.aliyun.com/repository/public") }\n    }\n  } catch (Throwable ignored) {}\n}\n' > /tmp/mirror.gradle
+          printf 'beforeSettings { s ->\n  s.pluginManagement.repositories {\n    maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }\n  }\n  s.dependencyResolutionManagement.repositories {\n    maven { url = uri("https://maven.aliyun.com/repository/google") }\n    maven { url = uri("https://maven.aliyun.com/repository/public") }\n  }\n}\nallprojects { p ->\n  try {\n    p.buildscript.repositories {\n      maven { url = uri("https://maven.aliyun.com/repository/google") }\n      maven { url = uri("https://maven.aliyun.com/repository/public") }\n    }\n  } catch (Throwable ignored) {}\n}\n' > /tmp/mirror.gradle || true
           code=1
           for i in 1 2 3; do
             echo "=== attempt $i ==="
@@ -28,7 +29,7 @@ jobs:
             if [ $code -eq 0 ]; then break; fi
             sleep 20
           done
-          tail -c 8000 "$RUNNER_TEMP/build.log" > "$RUNNER_TEMP/tail.log"
+          tail -c 8000 "$RUNNER_TEMP/build.log" > "$RUNNER_TEMP/tail.log" 2>/dev/null || true
           exit $code
       - name: Diagnose
         if: always()
@@ -38,8 +39,12 @@ jobs:
             echo '```'
             echo "build=${{ steps.build.outcome }}"
             echo "--- apk 文件 ---"
-            find app/build/outputs -name '*.apk' 2>/dev/null || echo "(无)"
-            echo "--- build tail ---"
-            cat "$RUNNER_TEMP/tail.log" 2>/dev/null || echo "(无)"
+            ls -1 app/build/outputs/apk/*/*/*.apk 2>/dev/null || echo "(无)"
+            echo "--- log size ---"
+            wc -c < "$RUNNER_TEMP/build.log" 2>/dev/null || echo "0"
+            echo "--- head ---"
+            head -c 4000 "$RUNNER_TEMP/build.log" 2>/dev/null || echo "(无)"
+            echo "--- tail ---"
+            tail -c 3000 "$RUNNER_TEMP/build.log" 2>/dev/null || echo "(无)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
