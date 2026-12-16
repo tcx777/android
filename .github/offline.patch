@@ -89,10 +89,11 @@ new file mode 100644
 index 0000000..0000000
 --- /dev/null
 +++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/OutboxCipherWriter.kt
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,247 @@
 +package com.x8bit.bitwarden.data.vault.offline
 +
 +import com.bitwarden.vault.CipherView
++import com.bitwarden.network.model.SyncResponseJson
 +import com.bitwarden.vault.EncryptionContext
 +import com.x8bit.bitwarden.data.vault.datasource.disk.entity.CipherEntity
 +import com.x8bit.bitwarden.data.vault.offline.crypto.OutboxCipher
@@ -191,8 +192,8 @@ index 0000000..0000000
 +                opType = OutboxEntity.OP_UPDATE,
 +                cipherTypeJson = json.encodeToString(stored.type),
 +                requestJson = json.encodeToString(context.toEncryptedNetworkCipher()),
-+                baseRevisionDate = existing?.revisionDate,
-+                basePayloadHash = existing?.let { cipher -> sha256(json.encodeToString(cipher)) },
++                baseRevisionDate = revisionDateOf(entity = existing),
++                basePayloadHash = existing?.let { cipher -> sha256(cipher.cipherJson) },
 +                // A PUT is idempotent, so an ambiguous failure is still safe to replay.
 +                state = OutboxEntity.STATE_PENDING,
 +                lastError = cause.message,
@@ -220,8 +221,8 @@ index 0000000..0000000
 +                opType = OutboxEntity.OP_SOFT_DELETE,
 +                cipherTypeJson = json.encodeToString(stored.type),
 +                requestJson = json.encodeToString(context.toEncryptedNetworkCipher()),
-+                baseRevisionDate = existing?.revisionDate,
-+                basePayloadHash = existing?.let { cipher -> sha256(json.encodeToString(cipher)) },
++                baseRevisionDate = revisionDateOf(entity = existing),
++                basePayloadHash = existing?.let { cipher -> sha256(cipher.cipherJson) },
 +                state = OutboxEntity.STATE_PENDING,
 +                lastError = cause.message,
 +            ),
@@ -247,11 +248,10 @@ index 0000000..0000000
 +                entityId = cipherId,
 +                serverId = existing?.id,
 +                opType = OutboxEntity.OP_HARD_DELETE,
-+                cipherTypeJson = existing?.let { cipher -> json.encodeToString(cipher.type) }
-+                    .orEmpty(),
-+                requestJson = existing?.let { cipher -> json.encodeToString(cipher) }.orEmpty(),
-+                baseRevisionDate = existing?.revisionDate,
-+                basePayloadHash = existing?.let { cipher -> sha256(json.encodeToString(cipher)) },
++                cipherTypeJson = existing?.cipherType.orEmpty(),
++                requestJson = existing?.cipherJson.orEmpty(),
++                baseRevisionDate = revisionDateOf(entity = existing),
++                basePayloadHash = existing?.let { cipher -> sha256(cipher.cipherJson) },
 +                state = OutboxEntity.STATE_PENDING,
 +                lastError = cause.message,
 +            ),
@@ -300,6 +300,19 @@ index 0000000..0000000
 +            updatedAtMillis = nowMillis,
 +        )
 +    }
++
++    /**
++     * `CipherEntity` stores no revision timestamp of its own; the value lives inside `cipher_json`.
++     * Reading it back is the only way to recover the concurrency baseline. A decode failure
++     * degrades to "no baseline", which pushes the replayer onto the conflict path instead of
++     * silently overwriting a newer server copy.
++     */
++    private fun revisionDateOf(entity: CipherEntity?): Instant? = entity
++        ?.let { row ->
++            runCatching {
++                json.decodeFromString<SyncResponseJson.Cipher>(row.cipherJson).revisionDate
++            }.getOrNull()
++        }
 +
 +    private fun com.bitwarden.network.model.SyncResponseJson.Cipher.toEntity(
 +        userId: String,
@@ -362,7 +375,7 @@ new file mode 100644
 index 0000000..0000000
 --- /dev/null
 +++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/OutboxReplayer.kt
-@@ -0,0 +1,563 @@
+@@ -0,0 +1,569 @@
 +package com.x8bit.bitwarden.data.vault.offline
 +
 +import com.bitwarden.network.model.CipherJsonRequest
@@ -697,7 +710,10 @@ index 0000000..0000000
 +                onSuccess = { response ->
 +                    when (response) {
 +                        is CreateCipherResponseJson.Invalid -> {
-+                            markFailed(operation = operation, message = response.message)
++                            markFailed(
++                                operation = operation,
++                                message = response.firstValidationErrorMessage,
++                            )
 +                            StepOutcome.NEXT
 +                        }
 +
@@ -769,7 +785,10 @@ index 0000000..0000000
 +                onSuccess = { response ->
 +                    when (response) {
 +                        is UpdateCipherResponseJson.Invalid -> {
-+                            markFailed(operation = operation, message = response.message)
++                            markFailed(
++                                operation = operation,
++                                message = response.firstValidationErrorMessage,
++                            )
 +                            StepOutcome.NEXT
 +                        }
 +
