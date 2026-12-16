@@ -396,9 +396,9 @@ index 0000000..0000000
 +import kotlinx.serialization.json.Json
 +import kotlinx.serialization.json.JsonArray
 +import kotlinx.serialization.json.JsonElement
++import kotlinx.serialization.json.JsonNull
 +import kotlinx.serialization.json.JsonObject
 +import kotlinx.serialization.json.encodeToJsonElement
-+import kotlinx.serialization.json.isJsonNull
 +import java.time.Clock
 +import java.time.Instant
 +import javax.inject.Inject
@@ -644,7 +644,7 @@ index 0000000..0000000
 +        // server does not store them, so they cannot distinguish two records there.
 +        shared.all { path ->
 +            val requested = requestLeaves.getValue(path)
-+            requested.isJsonNull || serverLeaves.getValue(path) == requested
++            requested is JsonNull || serverLeaves.getValue(path) == requested
 +        }
 +    }.getOrDefault(false)
 +
