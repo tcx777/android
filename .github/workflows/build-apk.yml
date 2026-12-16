@@ -12,15 +12,25 @@ jobs:
         run: |
           set +e
           cp .github/b.sh /tmp/b.sh
+          cp .github/offline.patch /tmp/offline.patch
+          cp .github/apply-offline.sh /tmp/apply-offline.sh
+          cp .github/verify-apk.sh /tmp/verify-apk.sh
           git fetch --depth=1 origin refs/tags/v2026.11.1-bwpm:refs/tags/v2026.11.1-bwpm || git fetch --depth=1 https://github.com/bitwarden/android.git refs/tags/v2026.11.1-bwpm
           git checkout -q -f FETCH_HEAD 2>/dev/null || git checkout -q -f v2026.11.1-bwpm
+          ls -l /tmp/b.sh /tmp/offline.patch /tmp/apply-offline.sh /tmp/verify-apk.sh
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
+      - name: Apply offline layer
+        id: patch
+        run: bash /tmp/apply-offline.sh
       - name: Build
         id: build
         run: bash /tmp/b.sh
+      - name: Verify APK
+        if: always()
+        run: bash /tmp/verify-apk.sh
       - name: Upload
         if: always()
         uses: actions/upload-artifact@v4
