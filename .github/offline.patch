@@ -370,6 +370,30 @@ index 90ed461..5d26c90 100644
                  onSuccess = {
                      reviewPromptManager.registerAddCipherAction()
                      it
+@@ -232,19 +232,21 @@ class CipherManagerImpl(
+     override suspend fun createCipherInOrganization(
+         cipherView: CipherView,
+         collectionIds: List<String>,
+     ): CreateCipherResult {
+         val userId = activeUserId
+             ?: return CreateCipherResult.Error(error = NoActiveUserException())
++        var offlineContext: EncryptionContext? = null
+         return vaultSdkSource
+             .encryptCipher(
+                 userId = userId,
+                 cipherView = cipherView,
+             )
+-            .flatMap {
++            .flatMap { context ->
++                offlineContext = context
+                 ciphersService.createCipherInOrganization(
+                     body = CreateCipherInOrganizationJsonRequest(
+-                        cipher = it.toEncryptedNetworkCipher(),
++                        cipher = context.toEncryptedNetworkCipher(),
+                         collectionIds = collectionIds,
+                     ),
+                 )
+             }
 @@ -238,8 +268,23 @@ class CipherManagerImpl(
              .hardDeleteCipher(cipherId = cipherId)
              .onSuccess { vaultDiskSource.deleteCipher(userId = userId, cipherId = cipherId) }
@@ -436,6 +460,46 @@ index 90ed461..5d26c90 100644
              )
      }
  
+@@ -287,16 +287,38 @@ class CipherManagerImpl(
+                         vaultDiskSource.saveCipher(
+                             userId = userId,
+                             cipher = response.cipher.copy(collectionIds = collectionIds),
+                         )
+                         CreateCipherResult.Success(cipherId = response.cipher.id)
+                     }
+                 }
+             }
+             .fold(
+-                onFailure = { CreateCipherResult.Error(error = it) },
++                onFailure = { throwable ->
++                    val context = offlineContext
++                    if (context != null && throwable.isOfflineUnreachable()) {
++                        outboxCipherWriter
++                            .saveOfflineCreate(
++                                userId = userId,
++                                context = context,
++                                cipherView = cipherView,
++                                cause = throwable,
++                            )
++                            .fold(
++                                onSuccess = { localId ->
++                                    CreateCipherResult.Success(
++                                        cipherId = localId,
++                                        savedOffline = true,
++                                    )
++                                },
++                                onFailure = { CreateCipherResult.Error(error = IllegalStateException("offline-save-failed: " + it.message, it)) },
++                            )
++                    } else {
++                        CreateCipherResult.Error(error = throwable)
++                    }
++                },
+                 onSuccess = {
+                     reviewPromptManager.registerAddCipherAction()
+                     it
+                 },
+             )
+     }
 @@ -369,15 +433,17 @@ class CipherManagerImpl(
      ): UpdateCipherResult {
          val userId = activeUserId
