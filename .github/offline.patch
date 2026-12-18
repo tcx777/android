@@ -607,7 +607,7 @@ new file mode 100644
 index 0000000..7d91237
 --- /dev/null
 +++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/OutboxCipherWriter.kt
-@@ -0,0 +1,286 @@
+@@ -0,0 +1,293 @@
 +package com.x8bit.bitwarden.data.vault.offline
 +
 +import com.bitwarden.vault.CipherView
@@ -707,8 +707,8 @@ index 0000000..7d91237
 +            opType = OutboxEntity.OP_UPDATE,
 +            cipherTypeJson = json.encodeToString(stored.type),
 +            requestJson = json.encodeToString(context.toEncryptedNetworkCipher()),
-+            baseRevisionDate = existing?.revisionDate,
-+            basePayloadHash = existing?.let { cipher -> sha256(json.encodeToString(cipher)) },
++            baseRevisionDate = existing?.revisionDateOrNull(),
++            basePayloadHash = existing?.let { cipher -> sha256(cipher.cipherJson) },
 +            // A PUT is idempotent, so an ambiguous failure is still safe to replay.
 +            state = OutboxEntity.STATE_PENDING,
 +            lastError = cause.message,
@@ -722,7 +722,7 @@ index 0000000..7d91237
 +                operation.copy(
 +                    opType = OutboxEntity.OP_CREATE,
 +                    serverId = null,
-+                    baseRevisionDate = null,
++                    baseRevisionDateMillis = null,
 +                    basePayloadHash = null,
 +                )
 +            } else {
@@ -766,8 +766,8 @@ index 0000000..7d91237
 +            opType = OutboxEntity.OP_SOFT_DELETE,
 +            cipherTypeJson = json.encodeToString(stored.type),
 +            requestJson = json.encodeToString(context.toEncryptedNetworkCipher()),
-+            baseRevisionDate = existing?.revisionDate,
-+            basePayloadHash = existing?.let { cipher -> sha256(json.encodeToString(cipher)) },
++            baseRevisionDate = existing?.revisionDateOrNull(),
++            basePayloadHash = existing?.let { cipher -> sha256(cipher.cipherJson) },
 +            state = OutboxEntity.STATE_PENDING,
 +            lastError = cause.message,
 +        )
@@ -807,11 +807,11 @@ index 0000000..7d91237
 +            entityId = cipherId,
 +            serverId = existing?.id,
 +            opType = OutboxEntity.OP_HARD_DELETE,
-+            cipherTypeJson = existing?.let { cipher -> json.encodeToString(cipher.type) }
++            cipherTypeJson = existing?.cipherType
 +                .orEmpty(),
-+            requestJson = existing?.let { cipher -> json.encodeToString(cipher) }.orEmpty(),
-+            baseRevisionDate = existing?.revisionDate,
-+            basePayloadHash = existing?.let { cipher -> sha256(json.encodeToString(cipher)) },
++            requestJson = existing?.cipherJson.orEmpty(),
++            baseRevisionDate = existing?.revisionDateOrNull(),
++            basePayloadHash = existing?.let { cipher -> sha256(cipher.cipherJson) },
 +            state = OutboxEntity.STATE_PENDING,
 +            lastError = cause.message,
 +        )
@@ -880,6 +880,13 @@ index 0000000..7d91237
 +        cipherJson = json.encodeToString(this),
 +        organizationId = organizationId,
 +    )
++
++    private fun CipherEntity.revisionDateOrNull(): Instant? = runCatching {
++        json.decodeFromString(
++            com.bitwarden.network.model.SyncResponseJson.Cipher.serializer(),
++            cipherJson,
++        ).revisionDate
++    }.getOrNull()
 +
 +    companion object {
 +        const val LOCAL_ID_PREFIX: String = "offline-"
@@ -955,7 +962,7 @@ index 0000000..c3cc496
 +import kotlinx.serialization.json.JsonElement
 +import kotlinx.serialization.json.JsonObject
 +import kotlinx.serialization.json.encodeToJsonElement
-+import kotlinx.serialization.json.isJsonNull
++import kotlinx.serialization.json.JsonNull
 +import java.time.Clock
 +import java.time.Instant
 +import javax.inject.Inject
@@ -1201,7 +1208,7 @@ index 0000000..c3cc496
 +        // server does not store them, so they cannot distinguish two records there.
 +        shared.all { path ->
 +            val requested = requestLeaves.getValue(path)
-+            requested.isJsonNull || serverLeaves.getValue(path) == requested
++            requested is JsonNull || serverLeaves.getValue(path) == requested
 +        }
 +    }.getOrDefault(false)
 +
