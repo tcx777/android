@@ -560,6 +560,18 @@ index e88a269..4aa5ade 100644
  
  /**
   * Default implementation of [VaultSyncManager].
+@@ -155,8 +158,8 @@ internal class VaultSyncManagerImpl(
+             combineDataStates(
+                 ciphersDataState,
+-                foldersDataState,
+-                collectionsDataState,
+-                sendsDataState,
++                foldersDataState.orEmptyOnError(),
++                collectionsDataState.orEmptyOnError(),
++                sendsDataState.orEmptyOnError(),
+             ) { ciphersData, foldersData, collectionsData, sendsData ->
+                 VaultData(
+                     decryptCipherListResult = ciphersData,
 @@ -300,7 +303,7 @@ internal class VaultSyncManagerImpl(
                          }
                      },
@@ -578,22 +590,22 @@ index e88a269..4aa5ade 100644
                  SyncVaultDataResult.Error(throwable = it)
              },
          )
-@@ -427,11 +430,12 @@ internal class VaultSyncManagerImpl(
+@@ -427,11 +430,9 @@ internal class VaultSyncManagerImpl(
              .onStart { mutableDecryptCipherListResultFlow.updateToPendingOrLoading() }
              .map {
                  vaultLockManager.waitUntilUnlocked(userId = userId)
 -                vaultSdkSource
 -                    .decryptCipherListWithFailures(
+-                        userId = userId,
+-                        cipherList = it.toEncryptedSdkCipherList(),
+-                    )
 +                decryptWithRetry {
-+                    vaultSdkSource.decryptCipherListWithFailures(
-                         userId = userId,
-                         cipherList = it.toEncryptedSdkCipherList(),
-                     )
++                    decryptCipherListIsolating(userId = userId, ciphers = it)
 +                }
                      .fold(
                          onSuccess = { result ->
                              DataState.Loaded(
-@@ -465,8 +469,12 @@ internal class VaultSyncManagerImpl(
+@@ -465,8 +469,13 @@ internal class VaultSyncManagerImpl(
              .onStart { mutableFoldersStateFlow.updateToPendingOrLoading() }
              .map {
                  vaultLockManager.waitUntilUnlocked(userId = userId)
@@ -607,7 +619,9 @@ index e88a269..4aa5ade 100644
 +                }
                      .fold(
                          onSuccess = { folders -> DataState.Loaded(folders.sortAlphabetically()) },
-                         onFailure = { throwable -> DataState.Error(throwable) },
+-                        onFailure = { throwable -> DataState.Error(throwable) },
++                        // Auxiliary flow: never blank the cipher list.
++                        onFailure = { DataState.Loaded(emptyList()) },
 @@ -483,11 +491,12 @@ internal class VaultSyncManagerImpl(
              .onStart { mutableCollectionsStateFlow.updateToPendingOrLoading() }
              .map {
@@ -623,7 +637,7 @@ index e88a269..4aa5ade 100644
                      .fold(
                          onSuccess = { collections ->
                              DataState.Loaded(
-@@ -515,8 +524,12 @@ internal class VaultSyncManagerImpl(
+@@ -515,8 +524,13 @@ internal class VaultSyncManagerImpl(
              .onStart { mutableSendDataStateFlow.updateToPendingOrLoading() }
              .map {
                  vaultLockManager.waitUntilUnlocked(userId = userId)
@@ -637,8 +651,10 @@ index e88a269..4aa5ade 100644
 +                }
                      .fold(
                          onSuccess = { sends -> DataState.Loaded(sends.sortAlphabetically()) },
-                         onFailure = { throwable -> DataState.Error(throwable) },
-@@ -533,22 +546,53 @@ internal class VaultSyncManagerImpl(
+-                        onFailure = { throwable -> DataState.Error(throwable) },
++                        // Auxiliary flow: never blank the cipher list.
++                        onFailure = { DataState.Loaded(emptyList()) },
+@@ -533,22 +546,121 @@ internal class VaultSyncManagerImpl(
          mutableSendDataStateFlow.update { DataState.Loading }
      }
  
@@ -704,6 +720,74 @@ index e88a269..4aa5ade 100644
          }
 +        return result
      }
++
++    /**
++     * Decrypts the cipher list, isolating per-item failures. The SDK whole-list decrypt
++     * fails as a unit if any single stored cipher is malformed (for example a locally
++     * created offline cipher whose id/shape the SDK rejects); without isolation one bad
++     * row blanks the entire vault list, item and add/edit screens included, and sync
++     * keeps preserving the row via the outbox gate so it never heals. On whole-list
++     * failure, retry item by item: good ciphers show normally, bad ones land in
++     * [DecryptCipherListResult.failures] where the UI already renders them as
++     * undecryptable entries. Only if every item fails (crypto not initialized, wrong
++     * key) is the original failure surfaced, wrapped with diagnostics.
++     */
++    private suspend fun decryptCipherListIsolating(
++        userId: String,
++        ciphers: List<SyncResponseJson.Cipher>,
++    ): Result<DecryptCipherListResult> {
++        val whole = vaultSdkSource.decryptCipherListWithFailures(
++            userId = userId,
++            cipherList = ciphers.toEncryptedSdkCipherList(),
++        )
++        if (whole.isSuccess || ciphers.isEmpty()) return whole
++        val successes = mutableListOf<com.bitwarden.vault.CipherListView>()
++        val failures = mutableListOf<com.bitwarden.vault.Cipher>()
++        ciphers.forEach { cipher ->
++            vaultSdkSource
++                .decryptCipherListWithFailures(
++                    userId = userId,
++                    cipherList = listOf(cipher).toEncryptedSdkCipherList(),
++                )
++                .fold(
++                    onSuccess = { result ->
++                        successes += result.successes
++                        failures += result.failures
++                    },
++                    onFailure = {
++                        failures += listOf(cipher).toEncryptedSdkCipherList()
++                    },
++                )
++        }
++        if (successes.isEmpty()) {
++            val cause = whole.exceptionOrNull()
++            return Result.failure(
++                IllegalStateException(
++                    "ciphers decrypt failed for all ${ciphers.size} items: " +
++                        "${cause?.javaClass?.simpleName}: ${cause?.message}",
++                    cause,
++                ),
++            )
++        }
++        return Result.success(
++            DecryptCipherListResult(successes = successes, failures = failures),
++        )
++    }
++
++    /** Auxiliary list flows must not blank the cipher list when they fail. */
++    private fun <T> DataState<List<T>>.orEmptyOnError(): DataState<List<T>> =
++        if (this is DataState.Error && data == null) {
++            DataState.Loaded(emptyList())
++        } else {
++            this
++        }
++
++    private fun DataState<SendData>.orEmptyOnError(): DataState<SendData> =
++        if (this is DataState.Error && data == null) {
++            DataState.Loaded(SendData(sendViewList = emptyList()))
++        } else {
++            this
++        }
  
      /**
 diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/di/VaultManagerModule.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/di/VaultManagerModule.kt
@@ -2479,6 +2563,20 @@ diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/ui/vault/feature/vault/Vaul
 index d234c5b..d1e9970 100644
 --- a/app/src/main/kotlin/com/x8bit/bitwarden/ui/vault/feature/vault/VaultViewModel.kt
 +++ b/app/src/main/kotlin/com/x8bit/bitwarden/ui/vault/feature/vault/VaultViewModel.kt
+@@ -1588,6 +1588,11 @@ class VaultViewModel @Inject constructor(
+     ) {
+-        val errorMessage = vaultData.error.userFriendlyMessage?.asText()
+-            ?: BitwardenString.vault_sync_failed_description.asText()
++        // Diagnostic build: surface the underlying failure so a screenshot identifies
++        // which flow/decrypt step produced a dataless error state.
++        val errorMessage = (
++            (vaultData.error.userFriendlyMessage
++                ?: BitwardenString.vault_sync_failed_description) +
++                "\n[diag] ${vaultData.error.javaClass.simpleName}: ${vaultData.error.message}"
++            ).asText()
+         mutableStateFlow.update { currentVaultState ->
+             vaultData
+                 .data
 @@ -1623,18 +1623,21 @@ class VaultViewModel @Inject constructor(
                              isNewItemTypesEnabled = state.isNewItemTypesEnabled,
                              isVfo1FoundationEnabled = state.isVfo1FoundationEnabled,
@@ -2508,7 +2606,7 @@ index d234c5b..d1e9970 100644
                      dialog = null,
                      isRefreshing = false,
                      validTotpIds = validTotpIds.toImmutableSet(),
-@@ -1746,8 +1749,8 @@ class VaultViewModel @Inject constructor(
+@@ -1746,9 +1749,9 @@ class VaultViewModel @Inject constructor(
          updateVaultState(
              vaultData = data,
              validTotpIds = validTotpIds,
