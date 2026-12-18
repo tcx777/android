@@ -497,7 +497,7 @@ index 90ed461..5d26c90 100644
              return createCipherWithSdk(
                  userId = userId,
                  cipherView = cipherView,
-@@ -146,17 +146,18 @@ class CipherManagerImpl(
+@@ -146,24 +146,26 @@ class CipherManagerImpl(
          val userId = activeUserId
              ?: return CreateCipherResult.Error(error = NoActiveUserException())
          // When removing the flag we can centralize creation in one method as both use
@@ -527,7 +527,7 @@ index 90ed461..5d26c90 100644
                      ),
                  )
              }
-@@ -185,7 +186,25 @@ class CipherManagerImpl(
+@@ -185,9 +186,31 @@ class CipherManagerImpl(
              }
              .fold(
 -                onFailure = { CreateCipherResult.Error(error = it) },
