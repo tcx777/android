@@ -2606,7 +2606,7 @@ index d234c5b..d1e9970 100644
                      dialog = null,
                      isRefreshing = false,
                      validTotpIds = validTotpIds.toImmutableSet(),
-@@ -1746,9 +1749,9 @@ class VaultViewModel @Inject constructor(
+@@ -1746,8 +1749,8 @@ class VaultViewModel @Inject constructor(
          updateVaultState(
              vaultData = data,
              validTotpIds = validTotpIds,
