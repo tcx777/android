@@ -29,7 +29,7 @@ index 6e6bd75..b55eab3 100644
  
      override fun onLowMemory() {
 diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/VaultDiskSourceImpl.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/VaultDiskSourceImpl.kt
-index 6e1e5cc..a285903 100644
+index 6e1e5cc..ef413b7 100644
 --- a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/VaultDiskSourceImpl.kt
 +++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/VaultDiskSourceImpl.kt
 @@ -4,6 +4,7 @@ import com.bitwarden.core.data.manager.dispatcher.DispatcherManager
@@ -40,7 +40,16 @@ index 6e1e5cc..a285903 100644
  import com.x8bit.bitwarden.data.vault.datasource.disk.dao.CiphersDao
  import com.x8bit.bitwarden.data.vault.datasource.disk.dao.CollectionsDao
  import com.x8bit.bitwarden.data.vault.datasource.disk.dao.DomainsDao
-@@ -36,6 +37,7 @@ class VaultDiskSourceImpl(
+@@ -26,6 +27,8 @@ import kotlinx.coroutines.withContext
+ import kotlinx.serialization.json.Json
+ import timber.log.Timber
+ 
++private const val LEGACY_OFFLINE_ID_PREFIX: String = "offline-"
++
+ /**
+  * Default implementation of [VaultDiskSource].
+  */
+@@ -36,6 +39,7 @@ class VaultDiskSourceImpl(
      private val domainsDao: DomainsDao,
      private val foldersDao: FoldersDao,
      private val sendsDao: SendsDao,
@@ -48,7 +57,100 @@ index 6e1e5cc..a285903 100644
      private val json: Json,
      private val dispatcherManager: DispatcherManager,
  ) : VaultDiskSource {
-@@ -353,6 +355,17 @@ class VaultDiskSourceImpl(
+@@ -78,6 +82,9 @@ class VaultDiskSourceImpl(
+                                 }
+                             }
+                             .awaitAll()
++                            .map { cipher ->
++                                repairLegacyOfflineCipher(userId = userId, cipher = cipher)
++                            }
+                     }
+                 },
+         )
+@@ -94,6 +101,7 @@ class VaultDiskSourceImpl(
+                     }
+                 }
+                 .awaitAll()
++                .map { cipher -> repairLegacyOfflineCipher(userId = userId, cipher = cipher) }
+         }
+     }
+ 
+@@ -136,16 +144,64 @@ class VaultDiskSourceImpl(
+     override suspend fun getCipher(
+         userId: String,
+         cipherId: String,
+-    ): SyncResponseJson.Cipher? =
+-        ciphersDao
+-            .getCipher(userId = userId, cipherId = cipherId)
+-            ?.let { entity ->
+-                withContext(context = dispatcherManager.default) {
+-                    json.decodeFromStringWithErrorCallback<SyncResponseJson.Cipher>(
+-                        string = entity.cipherJson,
+-                    ) { Timber.e(it, "Failed to deserialize Cipher in Vault") }
+-                }
+-            }
++    ): SyncResponseJson.Cipher? {
++        // Item screens address repaired ciphers by their bare UUID; fall back
++        // to the legacy prefixed id so the row is found and repaired in place.
++        val entity = ciphersDao.getCipher(userId = userId, cipherId = cipherId)
++            ?: ciphersDao.getCipher(
++                userId = userId,
++                cipherId = LEGACY_OFFLINE_ID_PREFIX + cipherId,
++            )
++            ?: return null
++        val cipher = withContext(context = dispatcherManager.default) {
++            json.decodeFromStringWithErrorCallback<SyncResponseJson.Cipher>(
++                string = entity.cipherJson,
++            ) { Timber.e(it, "Failed to deserialize Cipher in Vault") }
++        }
++        return repairLegacyOfflineCipher(userId = userId, cipher = cipher)
++    }
++
++    /**
++     * Earlier builds stored offline-created ciphers under `offline-<uuid>`
++     * placeholder ids. The SDK models cipher ids as UUIDs, so those rows fail
++     * every decrypt (list shows them as undecryptable, item screen errors).
++     * Rewrite such a row under its bare UUID, following queued outbox
++     * operations to the new id, and return the repaired cipher. Idempotent:
++     * rows already carrying a plain UUID are returned untouched.
++     */
++    private suspend fun repairLegacyOfflineCipher(
++        userId: String,
++        cipher: SyncResponseJson.Cipher,
++    ): SyncResponseJson.Cipher {
++        if (!cipher.id.startsWith(LEGACY_OFFLINE_ID_PREFIX)) return cipher
++        val bareId = cipher.id.removePrefix(LEGACY_OFFLINE_ID_PREFIX)
++        if (runCatching { java.util.UUID.fromString(bareId) }.isFailure) return cipher
++        val repaired = cipher.copy(
++            id = bareId,
++            collectionIds = cipher.collectionIds ?: emptyList(),
++            shouldEdit = true,
++            shouldViewPassword = true,
++            permissions = cipher.permissions
++                ?: SyncResponseJson.Cipher.CipherPermissions(
++                    delete = true,
++                    restore = true,
++                ),
++        )
++        runCatching {
++            outboxDao.repairLegacyOfflineCipher(
++                userId = userId,
++                oldId = cipher.id,
++                repairedCipher = CipherEntity(
++                    id = repaired.id,
++                    userId = userId,
++                    cipherType = json.encodeToString(repaired.type),
++                    cipherJson = json.encodeToString(repaired),
++                    organizationId = repaired.organizationId,
++                ),
++            )
++        }.onFailure { Timber.e(it, "Failed to repair legacy offline cipher id") }
++        return repaired
++    }
+ 
+     override suspend fun deleteCipher(userId: String, cipherId: String) {
+         ciphersDao.deleteCipher(userId, cipherId)
+@@ -353,6 +409,17 @@ class VaultDiskSourceImpl(
          userId: String,
          vault: SyncResponseJson,
      ) {
@@ -66,7 +168,7 @@ index 6e1e5cc..a285903 100644
          coroutineScope {
              val deferredCiphers = async {
                  ciphersDao.replaceAllCiphers(
-@@ -438,6 +451,104 @@ class VaultDiskSourceImpl(
+@@ -438,6 +505,104 @@ class VaultDiskSourceImpl(
          }
      }
  
@@ -540,7 +642,7 @@ index 90ed461..64e12ab 100644
              )
      }
 diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/VaultSyncManagerImpl.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/VaultSyncManagerImpl.kt
-index e88a269..91367cf 100644
+index e88a269..1de817b 100644
 --- a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/VaultSyncManagerImpl.kt
 +++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/VaultSyncManagerImpl.kt
 @@ -47,6 +47,7 @@ import kotlinx.coroutines.CancellationException
@@ -913,10 +1015,10 @@ index 0000000..fb52c5e
 +}
 diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/OutboxCipherWriter.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/OutboxCipherWriter.kt
 new file mode 100644
-index 0000000..0346fb7
+index 0000000..34b643b
 --- /dev/null
 +++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/OutboxCipherWriter.kt
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,319 @@
 +package com.x8bit.bitwarden.data.vault.offline
 +
 +import com.bitwarden.vault.CipherView
@@ -963,7 +1065,11 @@ index 0000000..0346fb7
 +        cipherView: CipherView,
 +        cause: Throwable,
 +    ): Result<String> = runCatching {
-+        val localId = LOCAL_ID_PREFIX + UUID.randomUUID().toString()
++        // The SDK models cipher ids as UUIDs (CipherId newtype); a prefixed
++        // placeholder id makes every decrypt of this row fail. Local identity
++        // is tracked by the outbox row (entityId with serverId == null), so
++        // the placeholder itself must be a plain UUID.
++        val localId = UUID.randomUUID().toString()
 +        val now = clock.instant()
 +        val stored = context
 +            .toEncryptedNetworkCipherResponse()
@@ -974,6 +1080,7 @@ index 0000000..0346fb7
 +                deletedDate = null,
 +                archivedDate = null,
 +            )
++            .withLocalDefaults()
 +        // A POST is not idempotent on this API, so a request that may already have been accepted
 +        // must not be replayed automatically.
 +        val initialState = if (cause.isConnectionNotEstablished()) {
@@ -1009,6 +1116,7 @@ index 0000000..0346fb7
 +        val stored = context
 +            .toEncryptedNetworkCipherResponse()
 +            .copy(id = cipherId, revisionDate = clock.instant())
++            .withLocalDefaults()
 +        val operation = buildOperation(
 +            userId = userId,
 +            entityId = cipherId,
@@ -1061,6 +1169,7 @@ index 0000000..0346fb7
 +        val stored = context
 +            .toEncryptedNetworkCipherResponse()
 +            .copy(id = cipherId, revisionDate = now, deletedDate = now)
++            .withLocalDefaults()
 +        val previous = outboxDao.getOperationForEntity(userId = userId, entityId = cipherId)
 +        // A locally-created item that is soft-deleted before it ever reached the server is a
 +        // no-op: never send a create followed by a delete for the same placeholder.
@@ -1137,6 +1246,24 @@ index 0000000..0346fb7
 +        }
 +    }
 +
++
++    /**
++     * Fields the server normally fills in on its response. A locally stored
++     * offline cipher must carry the same defaults, otherwise the item screen
++     * treats it as read-only / not deletable even though it decrypts.
++     */
++    private fun com.bitwarden.network.model.SyncResponseJson.Cipher.withLocalDefaults():
++        com.bitwarden.network.model.SyncResponseJson.Cipher = copy(
++        collectionIds = collectionIds ?: emptyList(),
++        shouldEdit = true,
++        shouldViewPassword = true,
++        permissions = permissions
++            ?: com.bitwarden.network.model.SyncResponseJson.Cipher.CipherPermissions(
++                delete = true,
++                restore = true,
++            ),
++    )
++
 +    private suspend fun buildOperation(
 +        userId: String,
 +        entityId: String,
@@ -1198,7 +1325,8 @@ index 0000000..0346fb7
 +    }.getOrNull()
 +
 +    companion object {
-+        const val LOCAL_ID_PREFIX: String = "offline-"
++        /** Prefix used by earlier builds for local placeholder ids; repaired on load. */
++        const val LEGACY_LOCAL_ID_PREFIX: String = "offline-"
 +
 +        fun aadOf(opId: String, userId: String): ByteArray =
 +            "$opId|$userId".toByteArray(Charsets.UTF_8)
@@ -1946,10 +2074,10 @@ index 0000000..0d20fe7
 +)
 diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/dao/OutboxDao.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/dao/OutboxDao.kt
 new file mode 100644
-index 0000000..27eb8d7
+index 0000000..4422da7
 --- /dev/null
 +++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/dao/OutboxDao.kt
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,234 @@
 +package com.x8bit.bitwarden.data.vault.offline.dao
 +
 +import androidx.room3.Dao
@@ -2154,6 +2282,34 @@ index 0000000..27eb8d7
 +    ) {
 +        deleteCipherRow(userId = userId, cipherId = entityId)
 +        deleteOperationsForEntity(userId = userId, entityId = entityId)
++    }
++
++    @Query(
++        "UPDATE offline_outbox SET entity_id = :newEntityId " +
++            "WHERE user_id = :userId AND entity_id = :oldEntityId",
++    )
++    suspend fun renameOutboxEntity(userId: String, oldEntityId: String, newEntityId: String)
++
++    /**
++     * Repairs a cipher stored by an earlier build under a prefixed placeholder
++     * id (`offline-<uuid>`), which the SDK cannot decrypt because cipher ids
++     * must be UUIDs. The row is rewritten under the bare UUID and every queued
++     * operation pointing at the old id follows it, atomically, so replay still
++     * targets the same local record and no duplicate is created.
++     */
++    @Transaction
++    suspend fun repairLegacyOfflineCipher(
++        userId: String,
++        oldId: String,
++        repairedCipher: CipherEntity,
++    ) {
++        deleteCipherRow(userId = userId, cipherId = oldId)
++        insertCipherRow(entity = repairedCipher)
++        renameOutboxEntity(
++            userId = userId,
++            oldEntityId = oldId,
++            newEntityId = repairedCipher.id,
++        )
 +    }
 +}
 diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/entity/OutboxEntity.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/entity/OutboxEntity.kt
