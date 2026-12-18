@@ -488,6 +488,105 @@ index 90ed461..5d26c90 100644
                  onSuccess = { it },
              )
      }
+@@ -102,7 +102,7 @@ class CipherManagerImpl(
+     override suspend fun createCipher(cipherView: CipherView): CreateCipherResult {
+         val userId = activeUserId
+             ?: return CreateCipherResult.Error(error = NoActiveUserException())
+-        if (featureFlagManager.getFeatureFlag(FlagKey.SdkCipherOperations)) {
++        if (false && featureFlagManager.getFeatureFlag(FlagKey.SdkCipherOperations)) {
+             return createCipherWithSdk(
+                 userId = userId,
+                 cipherView = cipherView,
+@@ -146,17 +146,18 @@ class CipherManagerImpl(
+         val userId = activeUserId
+             ?: return CreateCipherResult.Error(error = NoActiveUserException())
+         // When removing the flag we can centralize creation in one method as both use
+         // the same SDK operation
+-        if (featureFlagManager.getFeatureFlag(FlagKey.SdkCipherOperations)) {
++        if (false && featureFlagManager.getFeatureFlag(FlagKey.SdkCipherOperations)) {
+             return createCipherWithSdk(
+                 userId = userId,
+                 cipherView = cipherView,
+                 collectionIds = collectionIds,
+             )
+         }
++        var offlineContext: EncryptionContext? = null
+         return vaultSdkSource
+             .encryptCipher(
+                 userId = userId,
+                 cipherView = cipherView,
+             )
+-            .flatMap {
++            .flatMap { context ->
++                offlineContext = context
+                 ciphersService.createCipherInOrganization(
+                     body = CreateCipherInOrganizationJsonRequest(
+-                        cipher = it.toEncryptedNetworkCipher(),
++                        cipher = context.toEncryptedNetworkCipher(),
+                         collectionIds = collectionIds,
+                     ),
+                 )
+             }
+@@ -185,7 +186,25 @@ class CipherManagerImpl(
+             }
+             .fold(
+-                onFailure = { CreateCipherResult.Error(error = it) },
++                onFailure = { throwable ->
++                    val context = offlineContext
++                    if (context != null && throwable.isOfflineUnreachable()) {
++                        outboxCipherWriter
++                            .saveOfflineCreate(
++                                userId = userId,
++                                context = context,
++                                cipherView = cipherView,
++                                cause = throwable,
++                            )
++                            .fold(
++                                onSuccess = { localId ->
++                                    CreateCipherResult.Success(
++                                        cipherId = localId,
++                                        savedOffline = true,
++                                    )
++                                },
++                                onFailure = { CreateCipherResult.Error(error = it) },
++                            )
++                    } else {
++                        CreateCipherResult.Error(error = throwable)
++                    }
++                },
+                 onSuccess = {
+                     reviewPromptManager.registerAddCipherAction()
+                     it
+                 },
+             )
+     }
+@@ -265,7 +284,7 @@ class CipherManagerImpl(
+     override suspend fun hardDeleteCipher(cipherId: String): DeleteCipherResult {
+         val userId = activeUserId
+             ?: return DeleteCipherResult.Error(error = NoActiveUserException())
+-        if (featureFlagManager.getFeatureFlag(FlagKey.SdkCipherOperations)) {
++        if (false && featureFlagManager.getFeatureFlag(FlagKey.SdkCipherOperations)) {
+             return vaultSdkSource
+                 .deleteCipher(userId = userId, cipherId = cipherId)
+                 .fold(
+@@ -288,7 +307,7 @@ class CipherManagerImpl(
+     ): DeleteCipherResult {
+         val userId = activeUserId
+             ?: return DeleteCipherResult.Error(error = NoActiveUserException())
+-        if (featureFlagManager.getFeatureFlag(FlagKey.SdkCipherOperations)) {
++        if (false && featureFlagManager.getFeatureFlag(FlagKey.SdkCipherOperations)) {
+             return vaultSdkSource
+                 .softDeleteCipher(userId = userId, cipherId = cipherId)
+                 .fold(
+@@ -442,7 +461,7 @@ class CipherManagerImpl(
+     ): UpdateCipherResult {
+         val userId = activeUserId
+             ?: return UpdateCipherResult.Error(error = NoActiveUserException())
+-        if (featureFlagManager.getFeatureFlag(FlagKey.SdkCipherOperations)) {
++        if (false && featureFlagManager.getFeatureFlag(FlagKey.SdkCipherOperations)) {
+             return updateCipherWithSdk(
+                 userId = userId,
+                 cipherId = cipherId,
 diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/di/VaultManagerModule.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/di/VaultManagerModule.kt
 index 51c4d50..897d7eb 100644
 --- a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/di/VaultManagerModule.kt
