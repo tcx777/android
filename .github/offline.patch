@@ -320,10 +320,18 @@ index 90ed461..5d26c90 100644
      private val clock: Clock,
      private val reviewPromptManager: ReviewPromptManager,
      dispatcherManager: DispatcherManager,
-@@ -87,12 +90,16 @@ class CipherManagerImpl(
+@@ -102,19 +105,23 @@ class CipherManagerImpl(
      override suspend fun createCipher(cipherView: CipherView): CreateCipherResult {
          val userId = activeUserId
              ?: return CreateCipherResult.Error(error = NoActiveUserException())
+-        if (featureFlagManager.getFeatureFlag(FlagKey.SdkCipherOperations)) {
++        if (false && featureFlagManager.getFeatureFlag(FlagKey.SdkCipherOperations)) {
+             return createCipherWithSdk(
+                 userId = userId,
+                 cipherView = cipherView,
+                 collectionIds = emptyList(),
+             )
+         }
 +        var offlineContext: EncryptionContext? = null
          return vaultSdkSource
              .encryptCipher(
@@ -338,15 +346,6 @@ index 90ed461..5d26c90 100644
              .map { response ->
                  when (response) {
                      is CreateCipherResponseJson.Invalid -> {
-@@ -102,7 +102,7 @@ class CipherManagerImpl(
-     override suspend fun createCipher(cipherView: CipherView): CreateCipherResult {
-         val userId = activeUserId
-             ?: return CreateCipherResult.Error(error = NoActiveUserException())
--        if (featureFlagManager.getFeatureFlag(FlagKey.SdkCipherOperations)) {
-+        if (false && featureFlagManager.getFeatureFlag(FlagKey.SdkCipherOperations)) {
-             return createCipherWithSdk(
-                 userId = userId,
-                 cipherView = cipherView,
 @@ -109,7 +116,30 @@ class CipherManagerImpl(
                  }
              }
