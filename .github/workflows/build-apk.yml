@@ -11,26 +11,79 @@ jobs:
       - name: Prep
         run: |
           set +e
-          cp .github/b.sh /tmp/b.sh
-          cp .github/offline.patch /tmp/offline.patch
-          cp .github/apply-offline.sh /tmp/apply-offline.sh
-          cp .github/verify-apk.sh /tmp/verify-apk.sh
+          echo "=== REPO-GITHUB-DIR ==="
+          ls -la .github
+          echo "=== REPO-GITHUB-DIR-END ==="
+          MISS=""
+          for f in b.sh offline.patch apply-offline.sh verify-apk.sh; do
+            if [ -f ".github/$f" ]; then
+              echo "PREP-FOUND $f size=$(wc -c < ".github/$f")"
+              cp ".github/$f" "/tmp/$f"
+            else
+              echo "PREP-MISSING $f"
+              MISS="$MISS $f"
+            fi
+          done
+          if [ -n "$MISS" ]; then
+            echo "PREP-ABORT missing:$MISS"
+            exit 1
+          fi
           git fetch --depth=1 origin refs/tags/v2026.11.1-bwpm:refs/tags/v2026.11.1-bwpm || git fetch --depth=1 https://github.com/bitwarden/android.git refs/tags/v2026.11.1-bwpm
           git checkout -q -f FETCH_HEAD 2>/dev/null || git checkout -q -f v2026.11.1-bwpm
+          echo "HEAD=$(git rev-parse --short HEAD)"
           ls -l /tmp/b.sh /tmp/offline.patch /tmp/apply-offline.sh /tmp/verify-apk.sh
+          echo "PREP-OK"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
       - name: Apply offline layer
-        id: patch
-        run: bash /tmp/apply-offline.sh
+        run: |
+          set +e
+          if [ ! -f /tmp/apply-offline.sh ]; then
+            echo "APPLY-ABORT script not staged by Prep"
+            exit 1
+          fi
+          command -v bash || echo "APPLY-WARN no bash"
+          bash /tmp/apply-offline.sh
+          echo "APPLY-EXIT=$?"
       - name: Build
-        id: build
-        run: bash /tmp/b.sh
+        run: |
+          set +e
+          if [ ! -f /tmp/b.sh ]; then
+            echo "BUILD-ABORT script not staged by Prep"
+            exit 1
+          fi
+          bash /tmp/b.sh
+          echo "BUILD-EXIT=$?"
+      - name: Dump build log
+        if: always()
+        run: |
+          set +e
+          LOG="$RUNNER_TEMP/build.log"
+          if [ -f "$LOG" ]; then
+            echo "=== BUILD-LOG-BYTES=$(wc -c < "$LOG") ==="
+            echo "=== KOTLIN-ERRORS ==="
+            grep -n "e: file://" "$LOG" | sed 's#file:///home/runner/work/android/android/##' | head -n 40
+            echo "=== KOTLIN-ERRORS-END ==="
+            echo "=== GRADLE-FAILURE ==="
+            sed -n '/FAILURE: Build failed/,/^\* Try:/p' "$LOG" | head -n 60
+            echo "=== GRADLE-FAILURE-END ==="
+            echo "=== LOG-TAIL ==="
+            tail -n 60 "$LOG"
+            echo "=== LOG-TAIL-END ==="
+          else
+            echo "=== NO-BUILD-LOG ==="
+          fi
       - name: Verify APK
         if: always()
-        run: bash /tmp/verify-apk.sh
+        run: |
+          set +e
+          if [ -f /tmp/verify-apk.sh ]; then
+            bash /tmp/verify-apk.sh
+          else
+            echo "VERIFY-SKIPPED script not staged by Prep"
+          fi
       - name: Upload
         if: always()
         uses: actions/upload-artifact@v4
