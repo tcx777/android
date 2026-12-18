@@ -540,10 +540,27 @@ index 90ed461..64e12ab 100644
              )
      }
 diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/VaultSyncManagerImpl.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/VaultSyncManagerImpl.kt
-index e88a269..78ba07d 100644
+index e88a269..4aa5ade 100644
 --- a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/VaultSyncManagerImpl.kt
 +++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/VaultSyncManagerImpl.kt
-@@ -300,7 +300,7 @@ internal class VaultSyncManagerImpl(
+@@ -47,6 +47,7 @@ import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Job
+ import kotlinx.coroutines.async
++import kotlinx.coroutines.delay
+ import kotlinx.coroutines.flow.Flow
+ import kotlinx.coroutines.flow.MutableStateFlow
+ import kotlinx.coroutines.flow.SharingStarted
+@@ -72,6 +73,8 @@ import java.time.temporal.ChronoUnit
+  */
+ private const val STOP_TIMEOUT_DELAY_MS: Long = 1000L
+ private const val SYNC_IF_NECESSARY_DELAY_MIN: Long = 30L
++private const val DECRYPT_RETRY_ATTEMPTS: Int = 5
++private const val DECRYPT_RETRY_DELAY_MS: Long = 500L
+ 
+ /**
+  * Default implementation of [VaultSyncManager].
+@@ -300,7 +303,7 @@ internal class VaultSyncManagerImpl(
                          }
                      },
                      onFailure = {
@@ -552,7 +569,7 @@ index e88a269..78ba07d 100644
                          return SyncVaultDataResult.Error(throwable = it)
                      },
                  )
-@@ -352,7 +352,7 @@ internal class VaultSyncManagerImpl(
+@@ -352,7 +355,7 @@ internal class VaultSyncManagerImpl(
                  }
              },
              onFailure = {
@@ -561,7 +578,67 @@ index e88a269..78ba07d 100644
                  SyncVaultDataResult.Error(throwable = it)
              },
          )
-@@ -533,22 +533,26 @@ internal class VaultSyncManagerImpl(
+@@ -427,11 +430,12 @@ internal class VaultSyncManagerImpl(
+             .onStart { mutableDecryptCipherListResultFlow.updateToPendingOrLoading() }
+             .map {
+                 vaultLockManager.waitUntilUnlocked(userId = userId)
+-                vaultSdkSource
+-                    .decryptCipherListWithFailures(
++                decryptWithRetry {
++                    vaultSdkSource.decryptCipherListWithFailures(
+                         userId = userId,
+                         cipherList = it.toEncryptedSdkCipherList(),
+                     )
++                }
+                     .fold(
+                         onSuccess = { result ->
+                             DataState.Loaded(
+@@ -465,8 +469,12 @@ internal class VaultSyncManagerImpl(
+             .onStart { mutableFoldersStateFlow.updateToPendingOrLoading() }
+             .map {
+                 vaultLockManager.waitUntilUnlocked(userId = userId)
+-                vaultSdkSource
+-                    .decryptFolderList(userId = userId, folderList = it.toEncryptedSdkFolderList())
++                decryptWithRetry {
++                    vaultSdkSource.decryptFolderList(
++                        userId = userId,
++                        folderList = it.toEncryptedSdkFolderList(),
++                    )
++                }
+                     .fold(
+                         onSuccess = { folders -> DataState.Loaded(folders.sortAlphabetically()) },
+                         onFailure = { throwable -> DataState.Error(throwable) },
+@@ -483,11 +491,12 @@ internal class VaultSyncManagerImpl(
+             .onStart { mutableCollectionsStateFlow.updateToPendingOrLoading() }
+             .map {
+                 vaultLockManager.waitUntilUnlocked(userId = userId)
+-                vaultSdkSource
+-                    .decryptCollectionList(
++                decryptWithRetry {
++                    vaultSdkSource.decryptCollectionList(
+                         userId = userId,
+                         collectionList = it.toEncryptedSdkCollectionList(),
+                     )
++                }
+                     .fold(
+                         onSuccess = { collections ->
+                             DataState.Loaded(
+@@ -515,8 +524,12 @@ internal class VaultSyncManagerImpl(
+             .onStart { mutableSendDataStateFlow.updateToPendingOrLoading() }
+             .map {
+                 vaultLockManager.waitUntilUnlocked(userId = userId)
+-                vaultSdkSource
+-                    .decryptSendList(userId = userId, sendList = it.toEncryptedSdkSendList())
++                decryptWithRetry {
++                    vaultSdkSource.decryptSendList(
++                        userId = userId,
++                        sendList = it.toEncryptedSdkSendList(),
++                    )
++                }
+                     .fold(
+                         onSuccess = { sends -> DataState.Loaded(sends.sortAlphabetically()) },
+                         onFailure = { throwable -> DataState.Error(throwable) },
+@@ -533,22 +546,53 @@ internal class VaultSyncManagerImpl(
          mutableSendDataStateFlow.update { DataState.Loading }
      }
  
@@ -577,11 +654,7 @@ index e88a269..78ba07d 100644
 -        }
 -        mutableCollectionsStateFlow.update { currentState ->
 -            throwable.toNetworkOrErrorState(data = currentState.data)
--        }
--        mutableSendDataStateFlow.update { currentState ->
--            throwable.toNetworkOrErrorState(data = currentState.data)
--        }
-+    private fun updateVaultStateFlowsToError(userId: String, throwable: Throwable) {
++    private suspend fun updateVaultStateFlowsToError(userId: String, throwable: Throwable) {
 +        // Offline-first: a failed sync must not replace the locally stored vault with an
 +        // error state. The disk observers are the source of truth for the list and item
 +        // screens, so keep whatever local data is already loaded (or still loading from
@@ -592,7 +665,12 @@ index e88a269..78ba07d 100644
 +        fun <T> DataState<T>.keepLocalDataOrError(): DataState<T> =
 +            data?.let { localData -> DataState.Loaded(data = localData) }
 +                ?: if (hasSyncedBefore) {
-+                    this
++                    // A dataless Error/NoNetwork here usually means the disk observer's
++                    // first decrypt raced SDK crypto initialization on cold start and
++                    // failed; with no database change it would never re-emit and the
++                    // error page would stick. Drop back to Loading and force the disk
++                    // flows to re-emit below so local data is decrypted and shown.
++                    DataState.Loading
 +                } else {
 +                    throwable.toNetworkOrErrorState(data = null)
 +                }
@@ -601,6 +679,30 @@ index e88a269..78ba07d 100644
 +        mutableFoldersStateFlow.update { it.keepLocalDataOrError() }
 +        mutableCollectionsStateFlow.update { it.keepLocalDataOrError() }
 +        mutableSendDataStateFlow.update { it.keepLocalDataOrError() }
++        if (hasSyncedBefore) {
++            vaultDiskSource.resyncVaultData(userId = userId)
+         }
+-        mutableSendDataStateFlow.update { currentState ->
+-            throwable.toNetworkOrErrorState(data = currentState.data)
++    }
++
++    /**
++     * Retries a disk decrypt a few times. On cold start the disk observers can run before
++     * SDK crypto initialization finishes, making the first decrypt fail even though the
++     * local data is fine; offline there is no database change to trigger a re-emission,
++     * so without a retry the vault would stay on a dataless error state.
++     */
++    private suspend fun <T> decryptWithRetry(
++        decrypt: suspend () -> Result<T>,
++    ): Result<T> {
++        var result = decrypt()
++        var attempt = 0
++        while (result.isFailure && attempt < DECRYPT_RETRY_ATTEMPTS) {
++            attempt++
++            delay(DECRYPT_RETRY_DELAY_MS * attempt)
++            result = decrypt()
+         }
++        return result
      }
  
      /**
@@ -2374,10 +2476,10 @@ index 95876b3..0803592 100644
                  )
                  sendEvent(VaultItemEvent.NavigateBack)
 diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/ui/vault/feature/vault/VaultViewModel.kt b/app/src/main/kotlin/com/x8bit/bitwarden/ui/vault/feature/vault/VaultViewModel.kt
-index d234c5b..4deb131 100644
+index d234c5b..d1e9970 100644
 --- a/app/src/main/kotlin/com/x8bit/bitwarden/ui/vault/feature/vault/VaultViewModel.kt
 +++ b/app/src/main/kotlin/com/x8bit/bitwarden/ui/vault/feature/vault/VaultViewModel.kt
-@@ -1623,10 +1623,9 @@ class VaultViewModel @Inject constructor(
+@@ -1623,18 +1623,21 @@ class VaultViewModel @Inject constructor(
                              isNewItemTypesEnabled = state.isNewItemTypesEnabled,
                              isVfo1FoundationEnabled = state.isVfo1FoundationEnabled,
                          ),
@@ -2391,7 +2493,22 @@ index d234c5b..4deb131 100644
                          isRefreshing = false,
                          validTotpIds = validTotpIds.toImmutableSet(),
                      )
-@@ -1746,8 +1745,8 @@ class VaultViewModel @Inject constructor(
+                 }
+                 ?: currentVaultState.copy(
+-                    viewState = VaultState.ViewState.Error(
+-                        message = errorMessage,
+-                    ),
++                    // Never replace an already-shown local list with the full-page
++                    // sync error; offline the local vault must stay usable.
++                    viewState = currentVaultState.viewState
++                        .takeIf { it is VaultState.ViewState.Content }
++                        ?: VaultState.ViewState.Error(
++                            message = errorMessage,
++                        ),
+                     dialog = null,
+                     isRefreshing = false,
+                     validTotpIds = validTotpIds.toImmutableSet(),
+@@ -1746,8 +1749,8 @@ class VaultViewModel @Inject constructor(
          updateVaultState(
              vaultData = data,
              validTotpIds = validTotpIds,
