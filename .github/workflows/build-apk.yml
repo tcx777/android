@@ -46,7 +46,9 @@ jobs:
           fi
           command -v bash || echo "APPLY-WARN no bash"
           bash /tmp/apply-offline.sh
-          echo "APPLY-EXIT=$?"
+          APPLY_CODE=$?
+          echo "APPLY-EXIT=$APPLY_CODE"
+          exit $APPLY_CODE
       - name: Build
         run: |
           set +e
@@ -55,7 +57,9 @@ jobs:
             exit 1
           fi
           bash /tmp/b.sh
-          echo "BUILD-EXIT=$?"
+          BUILD_CODE=$?
+          echo "BUILD-EXIT=$BUILD_CODE"
+          exit $BUILD_CODE
       - name: Dump build log
         if: always()
         run: |
