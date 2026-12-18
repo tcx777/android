@@ -567,9 +567,9 @@ index e88a269..91367cf 100644
 -                foldersDataState,
 -                collectionsDataState,
 -                sendsDataState,
-+                foldersDataState.orEmptyOnError(),
-+                collectionsDataState.orEmptyOnError(),
-+                sendsDataState.orEmptyOnError(),
++                foldersDataState.orEmptyListOnError(),
++                collectionsDataState.orEmptyListOnError(),
++                sendsDataState.orEmptySendOnError(),
              ) { ciphersData, foldersData, collectionsData, sendsData ->
                  VaultData(
                      decryptCipherListResult = ciphersData,
@@ -780,14 +780,14 @@ index e88a269..91367cf 100644
      }
  
 +    /** Auxiliary list flows must not blank the cipher list when they fail. */
-+    private fun <T> DataState<List<T>>.orEmptyOnError(): DataState<List<T>> =
++    private fun <T> DataState<List<T>>.orEmptyListOnError(): DataState<List<T>> =
 +        if (this is DataState.Error<*> && data == null) {
 +            DataState.Loaded(emptyList())
 +        } else {
 +            this
 +        }
 +
-+    private fun DataState<SendData>.orEmptyOnError(): DataState<SendData> =
++    private fun DataState<SendData>.orEmptySendOnError(): DataState<SendData> =
 +        if (this is DataState.Error<*> && data == null) {
 +            DataState.Loaded(SendData(sendViewList = emptyList()))
 +        } else {
