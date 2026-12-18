@@ -52,10 +52,10 @@ echo "FIND-CANON-COPIES-END"
 echo "WRITER-95-110:"
 sed -n '95,112p' "$CANON/OutboxCipherWriter.kt"
 echo "WRITER-95-110-END"
-OLD_N=$(grep -c 'existing?\.revisionDate' "$CANON/OutboxCipherWriter.kt")
-NEW_N=$(grep -c 'revisionDateOf' "$CANON/OutboxCipherWriter.kt")
-echo "WRITER-OLD-PATTERN=$OLD_N WRITER-NEW-PATTERN=$NEW_N"
-if [ "$OLD_N" != "0" ] || [ "$NEW_N" = "0" ]; then
+BASE_N=$(grep -c 'existing?\.revisionDate' "$CANON/OutboxCipherWriter.kt")
+STALE_N=$(grep -c 'revisionDateOf' "$CANON/OutboxCipherWriter.kt" || true)
+echo "WRITER-BASE-PATTERN=$BASE_N WRITER-STALE-PATTERN=$STALE_N"
+if [ "$BASE_N" = "0" ] || [ "$STALE_N" != "0" ]; then
   echo "WRITER-STALE-COPY-DETECTED"
   exit 1
 fi
@@ -68,6 +68,11 @@ check() {
 check "$CANON/OutboxReplayer.kt" "reconcileUnknown" "unknown-reconcile"
 check "$CANON/OutboxReplayer.kt" "flattenLeaves" "full-field-compare"
 check "$CANON/util/OfflineErrors.kt" "isConnectPhaseTimeout" "connect-vs-read-timeout"
+check "$CANON/util/OfflineErrors.kt" "connection closed" "ssl-close-message-guard"
+check "$CANON/util/OfflineErrors.kt" "SSLException" "ssl-parent-class-guard"
+check "$CANON/dao/OutboxDao.kt" "getOperationForEntity" "same-item-merge"
+check "$CANON/dao/OutboxDao.kt" "cancelPendingCreate" "create-then-delete-cancel"
+check "$CANON/OutboxCipherWriter.kt" "replaceCipherAndRequeue" "writer-merge-call"
 check "$CANON/dao/OutboxDao.kt" "getReplayable" "replay-whitelist"
 check "$CANON/dao/OutboxDao.kt" "getUnknown" "unknown-query"
 check "$CANON/dao/OutboxDao.kt" "markReplayable" "unknown-replay-exit"
@@ -77,6 +82,8 @@ check "$CANON/OutboxCipherWriter.kt" "saveCipherAndEnqueue" "writer-uses-txn"
 check "app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/database/VaultDatabase.kt" "version = 11" "db-version-11"
 check "app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/VaultDiskSourceImpl.kt" "mergeVaultData" "sync-gate"
 check "app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/CipherManagerImpl.kt" "saveOfflineCreate" "offline-create-branch"
+check "app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/CipherManagerImpl.kt" "savedOffline = true" "offline-ui-marker"
+check "app/src/main/kotlin/com/x8bit/bitwarden/ui/vault/feature/addedit/VaultAddEditViewModel.kt" "已离线保存" "offline-snackbar"
 
 echo "PATCH-OK"
 exit 0

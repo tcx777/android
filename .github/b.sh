@@ -1,25 +1,42 @@
 #!/usr/bin/env bash
+# 构建脚本：由 .github/workflows/build-apk.yml 调用（路径 /tmp/b.sh）
 set +e
+
 chmod +x gradlew
+
 export GITHUB_ACTOR="$BW_ACTOR"
 export GITHUB_TOKEN="$BW_TOKEN"
+
 printf 'gpr.user=%s\ngpr.key=%s\n' "$BW_ACTOR" "$BW_TOKEN" >> gradle.properties
 mkdir -p ~/.gradle
 printf 'gpr.user=%s\ngpr.key=%s\n' "$BW_ACTOR" "$BW_TOKEN" >> ~/.gradle/gradle.properties
+
+# Gradle 初始化脚本（镜像仓库 + GitHub Packages 凭据 + 插件模块映射）
 echo 'YmVmb3JlU2V0dGluZ3MgeyBzIC0+CiAgcy5wbHVnaW5NYW5hZ2VtZW50LnJlcG9zaXRvcmllcyB7CiAgICBtYXZlbiB7IHVybCA9ICJodHRwczovL21hdmVuLmFsaXl1bi5jb20vcmVwb3NpdG9yeS9ncmFkbGUtcGx1Z2luIiB9CiAgICBtYXZlbiB7IHVybCA9ICJodHRwczovL21hdmVuLmFsaXl1bi5jb20vcmVwb3NpdG9yeS9nb29nbGUiIH0KICAgIG1hdmVuIHsgdXJsID0gImh0dHBzOi8vbWF2ZW4uYWxpeXVuLmNvbS9yZXBvc2l0b3J5L3B1YmxpYyIgfQogICAgZ29vZ2xlKCkKICAgIG1hdmVuQ2VudHJhbCgpCiAgfQogIHMuZGVwZW5kZW5jeVJlc29sdXRpb25NYW5hZ2VtZW50LnJlcG9zaXRvcmllcyB7CiAgICBtYXZlbiB7IHVybCA9ICJodHRwczovL21hdmVuLmFsaXl1bi5jb20vcmVwb3NpdG9yeS9nb29nbGUiIH0KICAgIG1hdmVuIHsgdXJsID0gImh0dHBzOi8vbWF2ZW4uYWxpeXVuLmNvbS9yZXBvc2l0b3J5L3B1YmxpYyIgfQogICAgZ29vZ2xlKCkKICAgIG1hdmVuQ2VudHJhbCgpCiAgICBtYXZlbiB7IHVybCA9ICJodHRwczovL21hdmVuLnBrZy5naXRodWIuY29tL2JpdHdhcmRlbi9zZGsiOyBjcmVkZW50aWFscyB7IHVzZXJuYW1lID0gU3lzdGVtLmdldGVudigiR0lUSFVCX0FDVE9SIik7IHBhc3N3b3JkID0gU3lzdGVtLmdldGVudigiR0lUSFVCX1RPS0VOIikgfSB9CiAgfQogIHMucGx1Z2luTWFuYWdlbWVudC5yZXNvbHV0aW9uU3RyYXRlZ3kuZWFjaFBsdWdpbiB7IGQgLT4KICAgIGRlZiBpZCA9IGQucmVxdWVzdGVkLmlkLmlkOyBkZWYgdiA9IGQucmVxdWVzdGVkLnZlcnNpb24KICAgIGRlZiBtID0gWyJjb20uYW5kcm9pZC5hcHBsaWNhdGlvbiI6ImNvbS5hbmRyb2lkLnRvb2xzLmJ1aWxkOmdyYWRsZSIsImNvbS5hbmRyb2lkLmxpYnJhcnkiOiJjb20uYW5kcm9pZC50b29scy5idWlsZDpncmFkbGUiLCJjb20uYW5kcm9pZC50ZXN0IjoiY29tLmFuZHJvaWQudG9vbHMuYnVpbGQ6Z3JhZGxlIiwiYW5kcm9pZHgucm9vbTMiOiJhbmRyb2lkeC5yb29tMzpyb29tMy1ncmFkbGUtcGx1Z2luIiwiY29tLmdvb2dsZS5kZXZ0b29scy5rc3AiOiJjb20uZ29vZ2xlLmRldnRvb2xzLmtzcDpzeW1ib2wtcHJvY2Vzc2luZy1ncmFkbGUtcGx1Z2luIiwiY29tLmdvb2dsZS5nbXMuZ29vZ2xlLXNlcnZpY2VzIjoiY29tLmdvb2dsZS5nbXM6Z29vZ2xlLXNlcnZpY2VzIiwiY29tLmdvb2dsZS5maXJlYmFzZS5jcmFzaGx5dGljcyI6ImNvbS5nb29nbGUuZmlyZWJhc2U6ZmlyZWJhc2UtY3Jhc2hseXRpY3MtZ3JhZGxlIiwiY29tLmdvb2dsZS5kYWdnZXIuaGlsdC5hbmRyb2lkIjoiY29tLmdvb2dsZS5kYWdnZXI6aGlsdC1hbmRyb2lkLWdyYWRsZS1wbHVnaW4iLCJvcmcuamV0YnJhaW5zLmtvdGxpbi5hbmRyb2lkIjoib3JnLmpldGJyYWlucy5rb3RsaW46a290bGluLWdyYWRsZS1wbHVnaW4iLCJvcmcuamV0YnJhaW5zLmtvdGxpbi5qdm0iOiJvcmcuamV0YnJhaW5zLmtvdGxpbjprb3RsaW4tZ3JhZGxlLXBsdWdpbiIsIm9yZy5qZXRicmFpbnMua290bGluLnBsdWdpbi5wYXJjZWxpemUiOiJvcmcuamV0YnJhaW5zLmtvdGxpbjprb3RsaW4tZ3JhZGxlLXBsdWdpbiIsIm9yZy5qZXRicmFpbnMua290bGluLnBsdWdpbi5zZXJpYWxpemF0aW9uIjoib3JnLmpldGJyYWlucy5rb3RsaW46a290bGluLXNlcmlhbGl6YXRpb24iLCJvcmcuamV0YnJhaW5zLmtvdGxpbi5wbHVnaW4uY29tcG9zZSI6Im9yZy5qZXRicmFpbnMua290bGluOmNvbXBvc2UtY29tcGlsZXItZ3JhZGxlLXBsdWdpbiIsIm9yZy5qZXRicmFpbnMua290bGlueC5rb3ZlciI6Im9yZy5qZXRicmFpbnMua290bGlueDprb3Zlci1ncmFkbGUtcGx1Z2luIiwiY29tLmRpZmZwbHVnLnNwb3RsZXNzIjoiY29tLmRpZmZwbHVnLnNwb3RsZXNzOnNwb3RsZXNzLXBsdWdpbi1ncmFkbGUiLCJpby5naXRsYWIuYXJ0dXJib3NjaC5kZXRla3QiOiJpby5naXRsYWIuYXJ0dXJib3NjaC5kZXRla3Q6ZGV0ZWt0LWdyYWRsZS1wbHVnaW4iLCJjb20uZ29vZ2xlLnByb3RvYnVmIjoiY29tLmdvb2dsZS5wcm90b2J1Zjpwcm90b2J1Zi1ncmFkbGUtcGx1Z2luIl0KICAgIGlmICh2ICE9IG51bGwgJiYgbS5jb250YWluc0tleShpZCkpIHsgZC51c2VNb2R1bGUobS5nZXQoaWQpICsgIjoiICsgdikgfSBlbHNlIHsgcHJpbnRsbigiVU5NQVBQRUQgIiArIGlkICsgIiAiICsgdikgfQogIH0KfQo=' | base64 -d > /tmp/mirror.gradle
+
+# 假的 google-services.json，让标准 flavor 的插件不报错
 echo 'eyJwcm9qZWN0X2luZm8iOnsicHJvamVjdF9udW1iZXIiOiIxIiwicHJvamVjdF9pZCI6ImJ3Zm9yayIsInN0b3JhZ2VfYnVja2V0IjoiYndmb3JrLmFwcHNwb3QuY29tIn0sImNsaWVudCI6W3siY2xpZW50X2luZm8iOnsibW9iaWxlc2RrX2FwcF9pZCI6IjE6MTphbmRyb2lkOjAiLCJhbmRyb2lkX2NsaWVudF9pbmZvIjp7InBhY2thZ2VfbmFtZSI6ImNvbS54OGJpdC5iaXR3YXJkZW4ifX0sIm9hdXRoX2NsaWVudCI6W10sImFwaV9rZXkiOlt7ImN1cnJlbnRfa2V5IjoiQUl6YVN5RDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCJ9XSwic2VydmljZXMiOnsiYXBwaW52aXRlX3NlcnZpY2UiOnsib3RoZXJfcGxhdGZvcm1fb2F1dGhfY2xpZW50IjpbXX19fSx7ImNsaWVudF9pbmZvIjp7Im1vYmlsZXNka19hcHBfaWQiOiIxOjE6YW5kcm9pZDoxIiwiYW5kcm9pZF9jbGllbnRfaW5mbyI6eyJwYWNrYWdlX25hbWUiOiJjb20ueDhiaXQuYml0d2FyZGVuLmRldiJ9fSwib2F1dGhfY2xpZW50IjpbXSwiYXBpX2tleSI6W3siY3VycmVudF9rZXkiOiJBSXphU3lEMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwIn1dLCJzZXJ2aWNlcyI6eyJhcHBpbnZpdGVfc2VydmljZSI6eyJvdGhlcl9wbGF0Zm9ybV9vYXV0aF9jbGllbnQiOltdfX19XSwiY29uZmlndXJhdGlvbl92ZXJzaW9uIjoiMSJ9' | base64 -d > app/google-services.json
-if ! grep -q beforeSettings /tmp/mirror.gradle; then echo "INIT-BROKEN" >> "$GITHUB_STEP_SUMMARY"; fi
-./gradlew -I /tmp/mirror.gradle :app:assembleFdroidDebug --no-daemon --stacktrace --write-locks -Dorg.gradle.dependency.verification=off > "$RUNNER_TEMP/build.log" 2>&1
+
+if ! grep -q beforeSettings /tmp/mirror.gradle; then
+  echo "INIT-BROKEN" >> "$GITHUB_STEP_SUMMARY"
+fi
+
+./gradlew -I /tmp/mirror.gradle :app:assembleFdroidDebug \
+  --no-daemon --stacktrace --write-locks \
+  -Dorg.gradle.dependency.verification=off > "$RUNNER_TEMP/build.log" 2>&1
 code=$?
 echo "code=$code" >> "$GITHUB_STEP_SUMMARY"
+
 {
   echo "## 诊断"
   echo '```'
   echo "任务数=$(grep -c 'Task :' "$RUNNER_TEMP/build.log" 2>/dev/null)"
-  awk '/FAILURE: Build failed/{f=1} f{print} /^BUILD FAILED/{if(f) exit}' "$RUNNER_TEMP/build.log" 2>/dev/null | grep -v '^\s*at ' | head -16 | fold -w 88
+  awk '/FAILURE: Build failed/{f=1} f{print} /^BUILD FAILED/{if(f) exit}' "$RUNNER_TEMP/build.log" 2>/dev/null \
+    | grep -v '^\s*at ' | head -16 | fold -w 88
   echo "=== apk ==="
   ls -1 app/build/outputs/apk/*/*/*.apk 2>/dev/null || echo "(无)"
   echo "END-OK"
   echo '```'
 } >> "$GITHUB_STEP_SUMMARY"
+
 exit $code

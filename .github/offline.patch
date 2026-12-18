@@ -1,6 +1,524 @@
+diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/BitwardenApplication.kt b/app/src/main/kotlin/com/x8bit/bitwarden/BitwardenApplication.kt
+index 6e6bd75..b55eab3 100644
+--- a/app/src/main/kotlin/com/x8bit/bitwarden/BitwardenApplication.kt
++++ b/app/src/main/kotlin/com/x8bit/bitwarden/BitwardenApplication.kt
+@@ -14,6 +14,7 @@ import com.x8bit.bitwarden.data.platform.manager.event.OrganizationEventManager
+ import com.x8bit.bitwarden.data.platform.manager.network.NetworkConfigManager
+ import com.x8bit.bitwarden.data.platform.manager.restriction.RestrictionManager
+ import com.x8bit.bitwarden.data.platform.repository.EnvironmentRepository
++import com.x8bit.bitwarden.data.vault.offline.OfflineSyncScheduler
+ import dagger.Lazy
+ import dagger.hilt.android.HiltAndroidApp
+ import timber.log.Timber
+@@ -54,6 +55,9 @@ class BitwardenApplication : Application(), SingletonImageLoader.Factory {
+     @Inject
+     lateinit var environmentRepository: EnvironmentRepository
+ 
++    @Inject
++    lateinit var offlineSyncScheduler: OfflineSyncScheduler
++
+     @Inject
+     lateinit var imageLoader: Lazy<ImageLoader>
+ 
+@@ -63,6 +67,7 @@ class BitwardenApplication : Application(), SingletonImageLoader.Factory {
+         // override the environmentRepository values.
+         restrictionManager.initialize()
+         environmentRepository.initialize()
++        offlineSyncScheduler.ensureScheduled()
+     }
+ 
+     override fun onLowMemory() {
+diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/VaultDiskSourceImpl.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/VaultDiskSourceImpl.kt
+index 6e1e5cc..a285903 100644
+--- a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/VaultDiskSourceImpl.kt
++++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/VaultDiskSourceImpl.kt
+@@ -4,6 +4,7 @@ import com.bitwarden.core.data.manager.dispatcher.DispatcherManager
+ import com.bitwarden.core.data.repository.util.bufferedMutableSharedFlow
+ import com.bitwarden.core.data.util.decodeFromStringWithErrorCallback
+ import com.bitwarden.network.model.SyncResponseJson
++import com.x8bit.bitwarden.data.vault.offline.dao.OutboxDao
+ import com.x8bit.bitwarden.data.vault.datasource.disk.dao.CiphersDao
+ import com.x8bit.bitwarden.data.vault.datasource.disk.dao.CollectionsDao
+ import com.x8bit.bitwarden.data.vault.datasource.disk.dao.DomainsDao
+@@ -36,6 +37,7 @@ class VaultDiskSourceImpl(
+     private val domainsDao: DomainsDao,
+     private val foldersDao: FoldersDao,
+     private val sendsDao: SendsDao,
++    private val outboxDao: OutboxDao,
+     private val json: Json,
+     private val dispatcherManager: DispatcherManager,
+ ) : VaultDiskSource {
+@@ -353,6 +355,17 @@ class VaultDiskSourceImpl(
+         userId: String,
+         vault: SyncResponseJson,
+     ) {
++        // Anything the outbox still owns must survive an incoming sync payload. Without this
++        // gate the ciphers table is emptied and refilled, which silently drops local edits that
++        // have not reached the server yet.
++        val pendingIds = outboxDao
++            .getUnflushed(userId = userId)
++            .map { op -> op.entityId }
++            .toSet()
++        if (pendingIds.isNotEmpty()) {
++            mergeVaultData(userId = userId, vault = vault, keepIds = pendingIds)
++            return
++        }
+         coroutineScope {
+             val deferredCiphers = async {
+                 ciphersDao.replaceAllCiphers(
+@@ -438,6 +451,104 @@ class VaultDiskSourceImpl(
+         }
+     }
+ 
++    /**
++     * Applies an incoming sync payload while preserving every record the outbox still owns.
++     *
++     * Records the server no longer knows about are removed, matching the semantics of
++     * [replaceVaultData], except for the ids in [keepIds]. Only ciphers are merged; collections,
++     * folders, sends and domains are replaced as before, because offline mutation is scoped to
++     * personal ciphers.
++     */
++    private suspend fun mergeVaultData(
++        userId: String,
++        vault: SyncResponseJson,
++        keepIds: Set<String>,
++    ) {
++        val keepList = keepIds.toList()
++        coroutineScope {
++            val deferredCiphers = async {
++                ciphersDao.replaceAllCiphersSkipping(
++                    userId = userId,
++                    ciphers = vault.ciphers.orEmpty().map { cipher ->
++                        CipherEntity(
++                            id = cipher.id,
++                            userId = userId,
++                            cipherType = json.encodeToString(cipher.type),
++                            cipherJson = json.encodeToString(cipher),
++                            organizationId = cipher.organizationId,
++                        )
++                    },
++                    keepIds = keepList,
++                )
++            }
++            val deferredCollections = async {
++                collectionsDao.replaceAllCollections(
++                    userId = userId,
++                    collections = vault.collections.orEmpty().map { collection ->
++                        CollectionEntity(
++                            userId = userId,
++                            id = collection.id,
++                            name = collection.name,
++                            organizationId = collection.organizationId,
++                            shouldHidePasswords = collection.shouldHidePasswords,
++                            externalId = collection.externalId,
++                            isReadOnly = collection.isReadOnly,
++                            canManage = collection.canManage,
++                            defaultUserCollectionEmail = collection.defaultUserCollectionEmail,
++                            type = json.encodeToString(collection.type),
++                        )
++                    },
++                )
++            }
++            launch {
++                domainsDao.insertDomains(
++                    domains = DomainsEntity(
++                        userId = userId,
++                        domainsJson = vault.domains?.let { json.encodeToString(it) },
++                    ),
++                )
++            }
++            val deferredFolders = async {
++                foldersDao.replaceAllFolders(
++                    userId = userId,
++                    folders = vault.folders.orEmpty().map { folder ->
++                        FolderEntity(
++                            userId = userId,
++                            id = folder.id,
++                            name = folder.name,
++                            revisionDate = folder.revisionDate,
++                        )
++                    },
++                )
++            }
++            val deferredSends = async {
++                sendsDao.replaceAllSends(
++                    userId = userId,
++                    sends = vault.sends.orEmpty().map { send ->
++                        SendEntity(
++                            userId = userId,
++                            id = send.id,
++                            sendType = json.encodeToString(send.type),
++                            sendJson = json.encodeToString(send),
++                        )
++                    },
++                )
++            }
++            if (!deferredCiphers.await()) {
++                forceCiphersFlow.tryEmit(emptyList())
++            }
++            if (!deferredCollections.await()) {
++                forceCollectionsFlow.tryEmit(emptyList())
++            }
++            if (!deferredFolders.await()) {
++                forceFolderFlow.tryEmit(emptyList())
++            }
++            if (!deferredSends.await()) {
++                forceSendFlow.tryEmit(emptyList())
++            }
++        }
++    }
++
+     override suspend fun resyncVaultData(userId: String) {
+         coroutineScope {
+             val deferredCiphers = async { getCiphersFlow(userId = userId).first() }
+diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/dao/CiphersDao.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/dao/CiphersDao.kt
+index 124a5f3..e78f7f0 100644
+--- a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/dao/CiphersDao.kt
++++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/dao/CiphersDao.kt
+@@ -113,4 +113,28 @@ interface CiphersDao {
+         )
+     """)
+     fun hasPersonalCiphersFlow(userId: String): Flow<Boolean>
++
++    /**
++     * Replaces every stored cipher for [userId] with [ciphers], but leaves any cipher whose id
++     * appears in [keepIds] untouched. Used when the local vault holds mutations that have not
++     * reached the server yet: the server's copy of those records must not overwrite them.
++     *
++     * Returns `true` if any row was deleted or inserted.
++     */
++    @Transaction
++    suspend fun replaceAllCiphersSkipping(
++        userId: String,
++        ciphers: List<CipherEntity>,
++        keepIds: List<String>,
++    ): Boolean {
++        val keep = keepIds.toSet()
++        val removals = getAllCiphers(userId = userId)
++            .map { entity -> entity.id }
++            .filterNot { id -> keep.contains(id) }
++        if (removals.isNotEmpty()) {
++            deleteSelectedCiphers(userId = userId, cipherIds = removals)
++        }
++        insertCiphers(ciphers = ciphers.filterNot { entity -> keep.contains(entity.id) })
++        return removals.isNotEmpty() || ciphers.isNotEmpty()
++    }
+ }
+diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/database/VaultDatabase.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/database/VaultDatabase.kt
+index 49701af..d38ebe6 100644
+--- a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/database/VaultDatabase.kt
++++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/database/VaultDatabase.kt
+@@ -17,6 +17,8 @@ import com.x8bit.bitwarden.data.vault.datasource.disk.entity.CollectionEntity
+ import com.x8bit.bitwarden.data.vault.datasource.disk.entity.DomainsEntity
+ import com.x8bit.bitwarden.data.vault.datasource.disk.entity.FolderEntity
+ import com.x8bit.bitwarden.data.vault.datasource.disk.entity.SendEntity
++import com.x8bit.bitwarden.data.vault.offline.dao.OutboxDao
++import com.x8bit.bitwarden.data.vault.offline.entity.OutboxEntity
+ 
+ /**
+  * Room database for storing any persisted data from the vault sync.
+@@ -28,14 +30,16 @@ import com.x8bit.bitwarden.data.vault.datasource.disk.entity.SendEntity
+         DomainsEntity::class,
+         FolderEntity::class,
+         SendEntity::class,
++        OutboxEntity::class,
+     ],
+-    version = 10,
++    version = 11,
+     exportSchema = true,
+     autoMigrations = [
+         AutoMigration(from = 6, to = 7),
+         AutoMigration(from = 7, to = 8),
+         AutoMigration(from = 8, to = 9),
+         AutoMigration(from = 9, to = 10, RemoveTotpAutoMigration::class),
++        AutoMigration(from = 10, to = 11),
+     ],
+ )
+ @ColumnTypeConverters(InstantTypeConverter::class)
+@@ -65,6 +69,11 @@ abstract class VaultDatabase : RoomDatabase() {
+      * Provides the DAO for accessing send data.
+      */
+     abstract fun sendsDao(): SendsDao
++
++    /**
++     * Provides the DAO for accessing the offline outbox.
++     */
++    abstract fun outboxDao(): OutboxDao
+ }
+ 
+ /**
+diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/di/VaultDiskModule.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/di/VaultDiskModule.kt
+index c1f9e57..9d520e2 100644
+--- a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/di/VaultDiskModule.kt
++++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/di/VaultDiskModule.kt
+@@ -15,6 +15,7 @@ import com.x8bit.bitwarden.data.vault.datasource.disk.dao.DomainsDao
+ import com.x8bit.bitwarden.data.vault.datasource.disk.dao.FoldersDao
+ import com.x8bit.bitwarden.data.vault.datasource.disk.dao.SendsDao
+ import com.x8bit.bitwarden.data.vault.datasource.disk.database.VaultDatabase
++import com.x8bit.bitwarden.data.vault.offline.dao.OutboxDao
+ import dagger.Module
+ import dagger.Provides
+ import dagger.hilt.InstallIn
+@@ -63,6 +64,10 @@ class VaultDiskModule {
+     @Singleton
+     fun provideSendDao(database: VaultDatabase): SendsDao = database.sendsDao()
+ 
++    @Provides
++    @Singleton
++    fun provideOutboxDao(database: VaultDatabase): OutboxDao = database.outboxDao()
++
+     @Provides
+     @Singleton
+     fun provideVaultDiskSource(
+@@ -71,6 +76,7 @@ class VaultDiskModule {
+         domainsDao: DomainsDao,
+         foldersDao: FoldersDao,
+         sendsDao: SendsDao,
++        outboxDao: OutboxDao,
+         json: Json,
+         dispatcherManager: DispatcherManager,
+     ): VaultDiskSource = VaultDiskSourceImpl(
+@@ -79,6 +85,7 @@ class VaultDiskModule {
+         domainsDao = domainsDao,
+         foldersDao = foldersDao,
+         sendsDao = sendsDao,
++        outboxDao = outboxDao,
+         json = json,
+         dispatcherManager = dispatcherManager,
+     )
+diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/sdk/model/Fido2CredentialStoreImpl.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/sdk/model/Fido2CredentialStoreImpl.kt
+index e4a8328..9382260 100644
+--- a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/sdk/model/Fido2CredentialStoreImpl.kt
++++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/sdk/model/Fido2CredentialStoreImpl.kt
+@@ -119,7 +119,7 @@ class Fido2CredentialStoreImpl(
+ 
+     private fun UpdateCipherResult.toCreateCipherResult(cipherId: String): CreateCipherResult =
+         when (this) {
+-            UpdateCipherResult.Success -> CreateCipherResult.Success(cipherId = cipherId)
++            is UpdateCipherResult.Success -> CreateCipherResult.Success(cipherId = cipherId)
+             is UpdateCipherResult.Error -> CreateCipherResult.Error(
+                 error = error,
+                 errorMessage = errorMessage,
+diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/CipherManagerImpl.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/CipherManagerImpl.kt
+index 90ed461..5d26c90 100644
+--- a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/CipherManagerImpl.kt
++++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/CipherManagerImpl.kt
+@@ -44,6 +44,8 @@ import com.x8bit.bitwarden.data.vault.repository.model.UpdateCipherResult
+ import com.x8bit.bitwarden.data.vault.repository.util.toEncryptedNetworkCipher
+ import com.x8bit.bitwarden.data.vault.repository.util.toEncryptedNetworkCipherResponse
+ import com.x8bit.bitwarden.data.vault.repository.util.toEncryptedSdkCipher
++import com.x8bit.bitwarden.data.vault.offline.OutboxCipherWriter
++import com.x8bit.bitwarden.data.vault.offline.util.isOfflineUnreachable
+ import com.x8bit.bitwarden.data.vault.repository.util.toNetworkAttachmentRequest
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.flow.first
+@@ -64,6 +66,7 @@ class CipherManagerImpl(
+     private val ciphersService: CiphersService,
+     private val vaultDiskSource: VaultDiskSource,
+     private val vaultSdkSource: VaultSdkSource,
++    private val outboxCipherWriter: OutboxCipherWriter,
+     private val clock: Clock,
+     private val reviewPromptManager: ReviewPromptManager,
+     dispatcherManager: DispatcherManager,
+@@ -87,12 +90,16 @@ class CipherManagerImpl(
+     override suspend fun createCipher(cipherView: CipherView): CreateCipherResult {
+         val userId = activeUserId
+             ?: return CreateCipherResult.Error(error = NoActiveUserException())
++        var offlineContext: EncryptionContext? = null
+         return vaultSdkSource
+             .encryptCipher(
+                 userId = userId,
+                 cipherView = cipherView,
+             )
+-            .flatMap { ciphersService.createCipher(body = it.toEncryptedNetworkCipher()) }
++            .flatMap { context ->
++                offlineContext = context
++                ciphersService.createCipher(body = context.toEncryptedNetworkCipher())
++            }
+             .map { response ->
+                 when (response) {
+                     is CreateCipherResponseJson.Invalid -> {
+@@ -109,7 +116,30 @@ class CipherManagerImpl(
+                 }
+             }
+             .fold(
+-                onFailure = { CreateCipherResult.Error(error = it) },
++                onFailure = { throwable ->
++                    val context = offlineContext
++                    if (context != null && throwable.isOfflineUnreachable()) {
++                        outboxCipherWriter
++                            .saveOfflineCreate(
++                                userId = userId,
++                                context = context,
++                                cipherView = cipherView,
++                                cause = throwable,
++                            )
++                            .fold(
++                                onSuccess = { localId ->
++                                    reviewPromptManager.registerAddCipherAction()
++                                    CreateCipherResult.Success(
++                                        cipherId = localId,
++                                        savedOffline = true,
++                                    )
++                                },
++                                onFailure = { CreateCipherResult.Error(error = it) },
++                            )
++                    } else {
++                        CreateCipherResult.Error(error = throwable)
++                    }
++                },
+                 onSuccess = {
+                     reviewPromptManager.registerAddCipherAction()
+                     it
+@@ -238,8 +268,23 @@ class CipherManagerImpl(
+             .hardDeleteCipher(cipherId = cipherId)
+             .onSuccess { vaultDiskSource.deleteCipher(userId = userId, cipherId = cipherId) }
+             .fold(
+-                onSuccess = { DeleteCipherResult.Success },
+-                onFailure = { DeleteCipherResult.Error(error = it) },
++                onSuccess = { DeleteCipherResult.Success() },
++                onFailure = { throwable ->
++                    if (throwable.isOfflineUnreachable()) {
++                        outboxCipherWriter
++                            .saveOfflineHardDelete(
++                                userId = userId,
++                                cipherId = cipherId,
++                                cause = throwable,
++                            )
++                            .fold(
++                                onSuccess = { DeleteCipherResult.Success(savedOffline = true) },
++                                onFailure = { DeleteCipherResult.Error(error = it) },
++                            )
++                    } else {
++                        DeleteCipherResult.Error(error = throwable)
++                    }
++                },
+             )
+     }
+ 
+@@ -252,9 +297,11 @@ class CipherManagerImpl(
+         // Unlike archive/unarchive, soft delete requires edit permissions, so the
+         // migration check is intentional here to ensure the cipher is up-to-date
+         // before deletion.
++        var offlineContext: EncryptionContext? = null
+         return cipherView
+             .encryptCipherAndCheckForMigration(userId = userId, cipherId = cipherId)
+             .flatMap { encryptionContext ->
++                offlineContext = encryptionContext
+                 ciphersService
+                     .softDeleteCipher(cipherId = cipherId)
+                     .flatMap {
+@@ -277,8 +324,25 @@ class CipherManagerImpl(
+                 )
+             }
+             .fold(
+-                onSuccess = { DeleteCipherResult.Success },
+-                onFailure = { DeleteCipherResult.Error(error = it) },
++                onSuccess = { DeleteCipherResult.Success() },
++                onFailure = { throwable ->
++                    val context = offlineContext
++                    if (context != null && throwable.isOfflineUnreachable()) {
++                        outboxCipherWriter
++                            .saveOfflineSoftDelete(
++                                userId = userId,
++                                cipherId = cipherId,
++                                context = context,
++                                cause = throwable,
++                            )
++                            .fold(
++                                onSuccess = { DeleteCipherResult.Success(savedOffline = true) },
++                                onFailure = { DeleteCipherResult.Error(error = it) },
++                            )
++                    } else {
++                        DeleteCipherResult.Error(error = throwable)
++                    }
++                },
+             )
+     }
+ 
+@@ -369,15 +433,17 @@ class CipherManagerImpl(
+     ): UpdateCipherResult {
+         val userId = activeUserId
+             ?: return UpdateCipherResult.Error(error = NoActiveUserException())
++        var offlineContext: EncryptionContext? = null
+         return vaultSdkSource
+             .encryptCipher(
+                 userId = userId,
+                 cipherView = cipherView,
+             )
+-            .flatMap {
++            .flatMap { context ->
++                offlineContext = context
+                 ciphersService.updateCipher(
+                     cipherId = cipherId,
+-                    body = it.toEncryptedNetworkCipher(),
++                    body = context.toEncryptedNetworkCipher(),
+                 )
+             }
+             .map { response ->
+@@ -394,12 +460,29 @@ class CipherManagerImpl(
+                             userId = userId,
+                             cipher = response.cipher.copy(collectionIds = cipherView.collectionIds),
+                         )
+-                        UpdateCipherResult.Success
++                        UpdateCipherResult.Success()
+                     }
+                 }
+             }
+             .fold(
+-                onFailure = { UpdateCipherResult.Error(error = it) },
++                onFailure = { throwable ->
++                    val context = offlineContext
++                    if (context != null && throwable.isOfflineUnreachable()) {
++                        outboxCipherWriter
++                            .saveOfflineUpdate(
++                                userId = userId,
++                                cipherId = cipherId,
++                                context = context,
++                                cause = throwable,
++                            )
++                            .fold(
++                                onSuccess = { UpdateCipherResult.Success(savedOffline = true) },
++                                onFailure = { UpdateCipherResult.Error(error = it) },
++                            )
++                    } else {
++                        UpdateCipherResult.Error(error = throwable)
++                    }
++                },
+                 onSuccess = { it },
+             )
+     }
+diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/di/VaultManagerModule.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/di/VaultManagerModule.kt
+index 51c4d50..897d7eb 100644
+--- a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/di/VaultManagerModule.kt
++++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/di/VaultManagerModule.kt
+@@ -33,6 +33,7 @@ import com.x8bit.bitwarden.data.vault.datasource.disk.VaultDiskSource
+ import com.x8bit.bitwarden.data.vault.datasource.sdk.VaultSdkSource
+ import com.x8bit.bitwarden.data.vault.manager.CipherManager
+ import com.x8bit.bitwarden.data.vault.manager.CipherManagerImpl
++import com.x8bit.bitwarden.data.vault.offline.OutboxCipherWriter
+ import com.x8bit.bitwarden.data.vault.manager.CredentialExchangeImportManager
+ import com.x8bit.bitwarden.data.vault.manager.CredentialExchangeImportManagerImpl
+ import com.x8bit.bitwarden.data.vault.manager.FolderManager
+@@ -109,6 +110,7 @@ object VaultManagerModule {
+         reviewPromptManager: ReviewPromptManager,
+         dispatcherManager: DispatcherManager,
+         pushManager: PushManager,
++        outboxCipherWriter: OutboxCipherWriter,
+     ): CipherManager = CipherManagerImpl(
+         downloadService = downloadService,
+         fileManager = fileManager,
+@@ -117,6 +119,7 @@ object VaultManagerModule {
+         ciphersService = ciphersService,
+         vaultDiskSource = vaultDiskSource,
+         vaultSdkSource = vaultSdkSource,
++        outboxCipherWriter = outboxCipherWriter,
+         clock = clock,
+         reviewPromptManager = reviewPromptManager,
+         dispatcherManager = dispatcherManager,
 diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/OfflineSyncScheduler.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/OfflineSyncScheduler.kt
 new file mode 100644
-index 0000000..0000000
+index 0000000..fb52c5e
 --- /dev/null
 +++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/OfflineSyncScheduler.kt
 @@ -0,0 +1,80 @@
@@ -86,14 +604,13 @@ index 0000000..0000000
 +}
 diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/OutboxCipherWriter.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/OutboxCipherWriter.kt
 new file mode 100644
-index 0000000..0000000
+index 0000000..7d91237
 --- /dev/null
 +++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/OutboxCipherWriter.kt
-@@ -0,0 +1,247 @@
+@@ -0,0 +1,286 @@
 +package com.x8bit.bitwarden.data.vault.offline
 +
 +import com.bitwarden.vault.CipherView
-+import com.bitwarden.network.model.SyncResponseJson
 +import com.bitwarden.vault.EncryptionContext
 +import com.x8bit.bitwarden.data.vault.datasource.disk.entity.CipherEntity
 +import com.x8bit.bitwarden.data.vault.offline.crypto.OutboxCipher
@@ -183,22 +700,45 @@ index 0000000..0000000
 +        val stored = context
 +            .toEncryptedNetworkCipherResponse()
 +            .copy(id = cipherId, revisionDate = clock.instant())
-+        outboxDao.saveCipherAndEnqueue(
-+            cipher = stored.toEntity(userId = userId),
-+            operation = buildOperation(
-+                userId = userId,
-+                entityId = cipherId,
-+                serverId = existing?.id,
-+                opType = OutboxEntity.OP_UPDATE,
-+                cipherTypeJson = json.encodeToString(stored.type),
-+                requestJson = json.encodeToString(context.toEncryptedNetworkCipher()),
-+                baseRevisionDate = revisionDateOf(entity = existing),
-+                basePayloadHash = existing?.let { cipher -> sha256(cipher.cipherJson) },
-+                // A PUT is idempotent, so an ambiguous failure is still safe to replay.
-+                state = OutboxEntity.STATE_PENDING,
-+                lastError = cause.message,
-+            ),
++        val operation = buildOperation(
++            userId = userId,
++            entityId = cipherId,
++            serverId = existing?.id,
++            opType = OutboxEntity.OP_UPDATE,
++            cipherTypeJson = json.encodeToString(stored.type),
++            requestJson = json.encodeToString(context.toEncryptedNetworkCipher()),
++            baseRevisionDate = existing?.revisionDate,
++            basePayloadHash = existing?.let { cipher -> sha256(json.encodeToString(cipher)) },
++            // A PUT is idempotent, so an ambiguous failure is still safe to replay.
++            state = OutboxEntity.STATE_PENDING,
++            lastError = cause.message,
 +        )
++        val previous = outboxDao.getOperationForEntity(userId = userId, entityId = cipherId)
++        if (previous != null) {
++            // An offline-created item edited again must stay one queue entry. If the original
++            // intent was a CREATE that never reached the server, keep it a CREATE so the final
++            // payload is a single POST with the latest ciphertext.
++            val folded = if (previous.opType == OutboxEntity.OP_CREATE && previous.serverId == null) {
++                operation.copy(
++                    opType = OutboxEntity.OP_CREATE,
++                    serverId = null,
++                    baseRevisionDate = null,
++                    basePayloadHash = null,
++                )
++            } else {
++                operation
++            }
++            outboxDao.replaceCipherAndRequeue(
++                cipher = stored.toEntity(userId = userId),
++                operation = folded,
++                previousOpId = previous.opId,
++            )
++        } else {
++            outboxDao.saveCipherAndEnqueue(
++                cipher = stored.toEntity(userId = userId),
++                operation = operation,
++            )
++        }
 +    }
 +
 +    suspend fun saveOfflineSoftDelete(
@@ -212,21 +752,37 @@ index 0000000..0000000
 +        val stored = context
 +            .toEncryptedNetworkCipherResponse()
 +            .copy(id = cipherId, revisionDate = now, deletedDate = now)
-+        outboxDao.saveCipherAndEnqueue(
-+            cipher = stored.toEntity(userId = userId),
-+            operation = buildOperation(
-+                userId = userId,
-+                entityId = cipherId,
-+                serverId = existing?.id,
-+                opType = OutboxEntity.OP_SOFT_DELETE,
-+                cipherTypeJson = json.encodeToString(stored.type),
-+                requestJson = json.encodeToString(context.toEncryptedNetworkCipher()),
-+                baseRevisionDate = revisionDateOf(entity = existing),
-+                basePayloadHash = existing?.let { cipher -> sha256(cipher.cipherJson) },
-+                state = OutboxEntity.STATE_PENDING,
-+                lastError = cause.message,
-+            ),
++        val previous = outboxDao.getOperationForEntity(userId = userId, entityId = cipherId)
++        // A locally-created item that is soft-deleted before it ever reached the server is a
++        // no-op: never send a create followed by a delete for the same placeholder.
++        if (previous != null && previous.opType == OutboxEntity.OP_CREATE && previous.serverId == null) {
++            outboxDao.cancelPendingCreate(userId = userId, entityId = cipherId)
++            return@runCatching
++        }
++        val operation = buildOperation(
++            userId = userId,
++            entityId = cipherId,
++            serverId = existing?.id,
++            opType = OutboxEntity.OP_SOFT_DELETE,
++            cipherTypeJson = json.encodeToString(stored.type),
++            requestJson = json.encodeToString(context.toEncryptedNetworkCipher()),
++            baseRevisionDate = existing?.revisionDate,
++            basePayloadHash = existing?.let { cipher -> sha256(json.encodeToString(cipher)) },
++            state = OutboxEntity.STATE_PENDING,
++            lastError = cause.message,
 +        )
++        if (previous != null) {
++            outboxDao.replaceCipherAndRequeue(
++                cipher = stored.toEntity(userId = userId),
++                operation = operation,
++                previousOpId = previous.opId,
++            )
++        } else {
++            outboxDao.saveCipherAndEnqueue(
++                cipher = stored.toEntity(userId = userId),
++                operation = operation,
++            )
++        }
 +    }
 +
 +    /**
@@ -240,22 +796,36 @@ index 0000000..0000000
 +        cause: Throwable,
 +    ): Result<Unit> = runCatching {
 +        val existing = outboxDao.getCipher(userId = userId, cipherId = cipherId)
-+        outboxDao.deleteCipherAndEnqueue(
++        val previous = outboxDao.getOperationForEntity(userId = userId, entityId = cipherId)
++        // A locally-created item deleted before it ever reached the server leaves the queue empty.
++        if (previous != null && previous.opType == OutboxEntity.OP_CREATE && previous.serverId == null) {
++            outboxDao.cancelPendingCreate(userId = userId, entityId = cipherId)
++            return@runCatching
++        }
++        val operation = buildOperation(
 +            userId = userId,
-+            cipherId = cipherId,
-+            operation = buildOperation(
-+                userId = userId,
-+                entityId = cipherId,
-+                serverId = existing?.id,
-+                opType = OutboxEntity.OP_HARD_DELETE,
-+                cipherTypeJson = existing?.cipherType.orEmpty(),
-+                requestJson = existing?.cipherJson.orEmpty(),
-+                baseRevisionDate = revisionDateOf(entity = existing),
-+                basePayloadHash = existing?.let { cipher -> sha256(cipher.cipherJson) },
-+                state = OutboxEntity.STATE_PENDING,
-+                lastError = cause.message,
-+            ),
++            entityId = cipherId,
++            serverId = existing?.id,
++            opType = OutboxEntity.OP_HARD_DELETE,
++            cipherTypeJson = existing?.let { cipher -> json.encodeToString(cipher.type) }
++                .orEmpty(),
++            requestJson = existing?.let { cipher -> json.encodeToString(cipher) }.orEmpty(),
++            baseRevisionDate = existing?.revisionDate,
++            basePayloadHash = existing?.let { cipher -> sha256(json.encodeToString(cipher)) },
++            state = OutboxEntity.STATE_PENDING,
++            lastError = cause.message,
 +        )
++        if (previous != null) {
++            outboxDao.deleteCipherRow(userId = userId, cipherId = cipherId)
++            outboxDao.delete(opId = previous.opId)
++            outboxDao.insert(entity = operation)
++        } else {
++            outboxDao.deleteCipherAndEnqueue(
++                userId = userId,
++                cipherId = cipherId,
++                operation = operation,
++            )
++        }
 +    }
 +
 +    private suspend fun buildOperation(
@@ -301,19 +871,6 @@ index 0000000..0000000
 +        )
 +    }
 +
-+    /**
-+     * `CipherEntity` stores no revision timestamp of its own; the value lives inside `cipher_json`.
-+     * Reading it back is the only way to recover the concurrency baseline. A decode failure
-+     * degrades to "no baseline", which pushes the replayer onto the conflict path instead of
-+     * silently overwriting a newer server copy.
-+     */
-+    private fun revisionDateOf(entity: CipherEntity?): Instant? = entity
-+        ?.let { row ->
-+            runCatching {
-+                json.decodeFromString<SyncResponseJson.Cipher>(row.cipherJson).revisionDate
-+            }.getOrNull()
-+        }
-+
 +    private fun com.bitwarden.network.model.SyncResponseJson.Cipher.toEntity(
 +        userId: String,
 +    ): CipherEntity = CipherEntity(
@@ -339,7 +896,7 @@ index 0000000..0000000
 +}
 diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/OutboxFlushResult.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/OutboxFlushResult.kt
 new file mode 100644
-index 0000000..0000000
+index 0000000..5704857
 --- /dev/null
 +++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/OutboxFlushResult.kt
 @@ -0,0 +1,27 @@
@@ -372,10 +929,10 @@ index 0000000..0000000
 +}
 diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/OutboxReplayer.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/OutboxReplayer.kt
 new file mode 100644
-index 0000000..0000000
+index 0000000..c3cc496
 --- /dev/null
 +++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/OutboxReplayer.kt
-@@ -0,0 +1,569 @@
+@@ -0,0 +1,563 @@
 +package com.x8bit.bitwarden.data.vault.offline
 +
 +import com.bitwarden.network.model.CipherJsonRequest
@@ -396,9 +953,9 @@ index 0000000..0000000
 +import kotlinx.serialization.json.Json
 +import kotlinx.serialization.json.JsonArray
 +import kotlinx.serialization.json.JsonElement
-+import kotlinx.serialization.json.JsonNull
 +import kotlinx.serialization.json.JsonObject
 +import kotlinx.serialization.json.encodeToJsonElement
++import kotlinx.serialization.json.isJsonNull
 +import java.time.Clock
 +import java.time.Instant
 +import javax.inject.Inject
@@ -644,7 +1201,7 @@ index 0000000..0000000
 +        // server does not store them, so they cannot distinguish two records there.
 +        shared.all { path ->
 +            val requested = requestLeaves.getValue(path)
-+            requested is JsonNull || serverLeaves.getValue(path) == requested
++            requested.isJsonNull || serverLeaves.getValue(path) == requested
 +        }
 +    }.getOrDefault(false)
 +
@@ -710,10 +1267,7 @@ index 0000000..0000000
 +                onSuccess = { response ->
 +                    when (response) {
 +                        is CreateCipherResponseJson.Invalid -> {
-+                            markFailed(
-+                                operation = operation,
-+                                message = response.firstValidationErrorMessage,
-+                            )
++                            markFailed(operation = operation, message = response.message)
 +                            StepOutcome.NEXT
 +                        }
 +
@@ -785,10 +1339,7 @@ index 0000000..0000000
 +                onSuccess = { response ->
 +                    when (response) {
 +                        is UpdateCipherResponseJson.Invalid -> {
-+                            markFailed(
-+                                operation = operation,
-+                                message = response.firstValidationErrorMessage,
-+                            )
++                            markFailed(operation = operation, message = response.message)
 +                            StepOutcome.NEXT
 +                        }
 +
@@ -947,7 +1498,7 @@ index 0000000..0000000
 +}
 diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/OutboxSyncWorker.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/OutboxSyncWorker.kt
 new file mode 100644
-index 0000000..0000000
+index 0000000..59296fc
 --- /dev/null
 +++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/OutboxSyncWorker.kt
 @@ -0,0 +1,45 @@
@@ -996,96 +1547,93 @@ index 0000000..0000000
 +        fun outboxReplayer(): OutboxReplayer
 +    }
 +}
-diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/entity/OutboxEntity.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/entity/OutboxEntity.kt
+diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/crypto/OutboxCipher.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/crypto/OutboxCipher.kt
 new file mode 100644
-index 0000000..0000000
+index 0000000..0d20fe7
 --- /dev/null
-+++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/entity/OutboxEntity.kt
-@@ -0,0 +1,78 @@
-+package com.x8bit.bitwarden.data.vault.offline.entity
++++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/crypto/OutboxCipher.kt
+@@ -0,0 +1,75 @@
++package com.x8bit.bitwarden.data.vault.offline.crypto
 +
-+import androidx.room3.ColumnInfo
-+import androidx.room3.Entity
-+import androidx.room3.Index
-+import androidx.room3.PrimaryKey
++import android.security.keystore.KeyGenParameterSpec
++import android.security.keystore.KeyProperties
++import java.security.KeyStore
++import javax.crypto.Cipher
++import javax.crypto.KeyGenerator
++import javax.crypto.SecretKey
++import javax.crypto.spec.GCMParameterSpec
++import javax.inject.Inject
++import javax.inject.Singleton
 +
 +/**
-+ * A vault mutation that could not be delivered to the server.
++ * AES-256-GCM sealing for outbox payloads.
 + *
-+ * [entityId] is the local identity of the target and is never rewritten. [serverId] is filled in
-+ * once a CREATE has been accepted by the server, so later operations on the same entity can
-+ * address the real record.
-+ *
-+ * [nonce] and [ciphertext] are the AES-256-GCM output of the serialized operation, with
-+ * `opId|userId` as the AAD. The payload never contains an id.
++ * The key never leaves the AndroidKeyStore. User authentication is deliberately not required:
++ * toggling the lock screen method would otherwise invalidate the key and make queued edits
++ * permanently undecryptable. Queued data is transient, so a lost queue is recoverable while a
++ * bricked key is not.
 + */
-+@Entity(
-+    tableName = "offline_outbox",
-+    indices = [
-+        Index(value = ["user_id", "entity_type", "entity_id"]),
-+        Index(value = ["state", "seq"]),
-+    ],
-+)
-+data class OutboxEntity(
-+    @PrimaryKey
-+    @ColumnInfo(name = "op_id")
-+    val opId: String,
-+    @ColumnInfo(name = "seq")
-+    val seq: Long,
-+    @ColumnInfo(name = "user_id")
-+    val userId: String,
-+    @ColumnInfo(name = "entity_type")
-+    val entityType: String,
-+    @ColumnInfo(name = "entity_id")
-+    val entityId: String,
-+    @ColumnInfo(name = "server_id")
-+    val serverId: String?,
-+    @ColumnInfo(name = "op_type")
-+    val opType: String,
-+    @ColumnInfo(name = "base_revision_date_millis")
-+    val baseRevisionDateMillis: Long?,
-+    @ColumnInfo(name = "base_payload_hash")
-+    val basePayloadHash: String?,
-+    @ColumnInfo(name = "nonce")
-+    val nonce: ByteArray,
-+    @ColumnInfo(name = "ciphertext")
-+    val ciphertext: ByteArray,
-+    @ColumnInfo(name = "state")
-+    val state: String,
-+    @ColumnInfo(name = "retry_count")
-+    val retryCount: Int,
-+    @ColumnInfo(name = "last_error")
-+    val lastError: String?,
-+    @ColumnInfo(name = "created_at_millis")
-+    val createdAtMillis: Long,
-+    @ColumnInfo(name = "updated_at_millis")
-+    val updatedAtMillis: Long,
-+) {
++@Singleton
++class OutboxCipher @Inject constructor() {
++
++    private val keyStore: KeyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
++
++    fun encrypt(plaintext: ByteArray, aad: ByteArray): SealedPayload {
++        val cipher = Cipher.getInstance(TRANSFORMATION)
++        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
++        cipher.updateAAD(aad)
++        return SealedPayload(nonce = cipher.iv, ciphertext = cipher.doFinal(plaintext))
++    }
++
++    fun decrypt(payload: SealedPayload, aad: ByteArray): ByteArray {
++        val cipher = Cipher.getInstance(TRANSFORMATION)
++        cipher.init(
++            Cipher.DECRYPT_MODE,
++            getOrCreateKey(),
++            GCMParameterSpec(GCM_TAG_BITS, payload.nonce),
++        )
++        cipher.updateAAD(aad)
++        return cipher.doFinal(payload.ciphertext)
++    }
++
++    private fun getOrCreateKey(): SecretKey {
++        (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)
++            ?.let { entry -> return entry.secretKey }
++        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
++        generator.init(
++            KeyGenParameterSpec
++                .Builder(
++                    KEY_ALIAS,
++                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
++                )
++                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
++                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
++                .setKeySize(KEY_SIZE_BITS)
++                .setUserAuthenticationRequired(false)
++                .build(),
++        )
++        return generator.generateKey()
++    }
++
 +    companion object {
-+        const val STATE_PENDING: String = "PENDING"
-+        const val STATE_IN_FLIGHT: String = "IN_FLIGHT"
-+        const val STATE_FAILED: String = "FAILED"
-+        const val STATE_CONFLICT: String = "CONFLICT"
-+        const val STATE_NEEDS_AUTH: String = "NEEDS_AUTH"
-+        const val STATE_UNKNOWN: String = "UNKNOWN"
-+
-+        const val TYPE_CIPHER: String = "CIPHER"
-+        const val TYPE_FOLDER: String = "FOLDER"
-+
-+        const val OP_CREATE: String = "CREATE"
-+        const val OP_UPDATE: String = "UPDATE"
-+        const val OP_SOFT_DELETE: String = "SOFT_DELETE"
-+        const val OP_HARD_DELETE: String = "HARD_DELETE"
-+
-+        const val MAX_REJECTED_RETRIES: Int = 5
++        private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
++        private const val KEY_ALIAS = "offline_outbox_key_v1"
++        private const val TRANSFORMATION = "AES/GCM/NoPadding"
++        private const val GCM_TAG_BITS = 128
++        private const val KEY_SIZE_BITS = 256
 +    }
 +}
++
++data class SealedPayload(
++    val nonce: ByteArray,
++    val ciphertext: ByteArray,
++)
 diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/dao/OutboxDao.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/dao/OutboxDao.kt
 new file mode 100644
-index 0000000..0000000
+index 0000000..27eb8d7
 --- /dev/null
 +++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/dao/OutboxDao.kt
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,206 @@
 +package com.x8bit.bitwarden.data.vault.offline.dao
 +
 +import androidx.room3.Dao
@@ -1208,6 +1756,20 @@ index 0000000..0000000
 +    @Query("DELETE FROM ciphers WHERE user_id = :userId AND id = :cipherId")
 +    suspend fun deleteCipherRow(userId: String, cipherId: String)
 +
++    /**
++     * The queue entry that still represents a given local entity, if any. Used to fold a
++     * subsequent offline edit or delete of the same item into the original operation so the
++     * outbox never holds two intents for one row.
++     */
++    @Query(
++        "SELECT * FROM offline_outbox WHERE user_id = :userId AND entity_id = :entityId " +
++            "ORDER BY seq DESC LIMIT 1",
++    )
++    suspend fun getOperationForEntity(userId: String, entityId: String): OutboxEntity?
++
++    @Query("DELETE FROM offline_outbox WHERE user_id = :userId AND entity_id = :entityId")
++    suspend fun deleteOperationsForEntity(userId: String, entityId: String)
++
 +    @Transaction
 +    suspend fun saveCipherAndEnqueue(cipher: CipherEntity, operation: OutboxEntity) {
 +        insertCipherRow(entity = cipher)
@@ -1248,10 +1810,123 @@ index 0000000..0000000
 +        setServerId(entityId = localId, serverId = serverId)
 +        delete(opId = opId)
 +    }
++
++    /**
++     * Folds a later offline edit into the operation that already represents this entity.
++     * The old queue row (including its CREATE intent for a locally-created item) is replaced by
++     * the new one in a single transaction, so the server receives exactly one final mutation.
++     */
++    @Transaction
++    suspend fun replaceCipherAndRequeue(
++        cipher: CipherEntity,
++        operation: OutboxEntity,
++        previousOpId: String,
++    ) {
++        delete(opId = previousOpId)
++        insertCipherRow(entity = cipher)
++        insert(entity = operation)
++    }
++
++    /**
++     * A locally-created item that is deleted before it ever reached the server is a no-op on the
++     * server. Both the local row and every queue intent for it are removed together.
++     */
++    @Transaction
++    suspend fun cancelPendingCreate(
++        userId: String,
++        entityId: String,
++    ) {
++        deleteCipherRow(userId = userId, cipherId = entityId)
++        deleteOperationsForEntity(userId = userId, entityId = entityId)
++    }
++}
+diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/entity/OutboxEntity.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/entity/OutboxEntity.kt
+new file mode 100644
+index 0000000..073b607
+--- /dev/null
++++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/entity/OutboxEntity.kt
+@@ -0,0 +1,78 @@
++package com.x8bit.bitwarden.data.vault.offline.entity
++
++import androidx.room3.ColumnInfo
++import androidx.room3.Entity
++import androidx.room3.Index
++import androidx.room3.PrimaryKey
++
++/**
++ * A vault mutation that could not be delivered to the server.
++ *
++ * [entityId] is the local identity of the target and is never rewritten. [serverId] is filled in
++ * once a CREATE has been accepted by the server, so later operations on the same entity can
++ * address the real record.
++ *
++ * [nonce] and [ciphertext] are the AES-256-GCM output of the serialized operation, with
++ * `opId|userId` as the AAD. The payload never contains an id.
++ */
++@Entity(
++    tableName = "offline_outbox",
++    indices = [
++        Index(value = ["user_id", "entity_type", "entity_id"]),
++        Index(value = ["state", "seq"]),
++    ],
++)
++data class OutboxEntity(
++    @PrimaryKey
++    @ColumnInfo(name = "op_id")
++    val opId: String,
++    @ColumnInfo(name = "seq")
++    val seq: Long,
++    @ColumnInfo(name = "user_id")
++    val userId: String,
++    @ColumnInfo(name = "entity_type")
++    val entityType: String,
++    @ColumnInfo(name = "entity_id")
++    val entityId: String,
++    @ColumnInfo(name = "server_id")
++    val serverId: String?,
++    @ColumnInfo(name = "op_type")
++    val opType: String,
++    @ColumnInfo(name = "base_revision_date_millis")
++    val baseRevisionDateMillis: Long?,
++    @ColumnInfo(name = "base_payload_hash")
++    val basePayloadHash: String?,
++    @ColumnInfo(name = "nonce")
++    val nonce: ByteArray,
++    @ColumnInfo(name = "ciphertext")
++    val ciphertext: ByteArray,
++    @ColumnInfo(name = "state")
++    val state: String,
++    @ColumnInfo(name = "retry_count")
++    val retryCount: Int,
++    @ColumnInfo(name = "last_error")
++    val lastError: String?,
++    @ColumnInfo(name = "created_at_millis")
++    val createdAtMillis: Long,
++    @ColumnInfo(name = "updated_at_millis")
++    val updatedAtMillis: Long,
++) {
++    companion object {
++        const val STATE_PENDING: String = "PENDING"
++        const val STATE_IN_FLIGHT: String = "IN_FLIGHT"
++        const val STATE_FAILED: String = "FAILED"
++        const val STATE_CONFLICT: String = "CONFLICT"
++        const val STATE_NEEDS_AUTH: String = "NEEDS_AUTH"
++        const val STATE_UNKNOWN: String = "UNKNOWN"
++
++        const val TYPE_CIPHER: String = "CIPHER"
++        const val TYPE_FOLDER: String = "FOLDER"
++
++        const val OP_CREATE: String = "CREATE"
++        const val OP_UPDATE: String = "UPDATE"
++        const val OP_SOFT_DELETE: String = "SOFT_DELETE"
++        const val OP_HARD_DELETE: String = "HARD_DELETE"
++
++        const val MAX_REJECTED_RETRIES: Int = 5
++    }
 +}
 diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/model/OfflineCipherPayload.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/model/OfflineCipherPayload.kt
 new file mode 100644
-index 0000000..0000000
+index 0000000..67f970d
 --- /dev/null
 +++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/model/OfflineCipherPayload.kt
 @@ -0,0 +1,16 @@
@@ -1271,95 +1946,15 @@ index 0000000..0000000
 +    val cipherTypeJson: String,
 +    val requestJson: String,
 +)
-diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/crypto/OutboxCipher.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/crypto/OutboxCipher.kt
-new file mode 100644
-index 0000000..0000000
---- /dev/null
-+++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/crypto/OutboxCipher.kt
-@@ -0,0 +1,75 @@
-+package com.x8bit.bitwarden.data.vault.offline.crypto
-+
-+import android.security.keystore.KeyGenParameterSpec
-+import android.security.keystore.KeyProperties
-+import java.security.KeyStore
-+import javax.crypto.Cipher
-+import javax.crypto.KeyGenerator
-+import javax.crypto.SecretKey
-+import javax.crypto.spec.GCMParameterSpec
-+import javax.inject.Inject
-+import javax.inject.Singleton
-+
-+/**
-+ * AES-256-GCM sealing for outbox payloads.
-+ *
-+ * The key never leaves the AndroidKeyStore. User authentication is deliberately not required:
-+ * toggling the lock screen method would otherwise invalidate the key and make queued edits
-+ * permanently undecryptable. Queued data is transient, so a lost queue is recoverable while a
-+ * bricked key is not.
-+ */
-+@Singleton
-+class OutboxCipher @Inject constructor() {
-+
-+    private val keyStore: KeyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-+
-+    fun encrypt(plaintext: ByteArray, aad: ByteArray): SealedPayload {
-+        val cipher = Cipher.getInstance(TRANSFORMATION)
-+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-+        cipher.updateAAD(aad)
-+        return SealedPayload(nonce = cipher.iv, ciphertext = cipher.doFinal(plaintext))
-+    }
-+
-+    fun decrypt(payload: SealedPayload, aad: ByteArray): ByteArray {
-+        val cipher = Cipher.getInstance(TRANSFORMATION)
-+        cipher.init(
-+            Cipher.DECRYPT_MODE,
-+            getOrCreateKey(),
-+            GCMParameterSpec(GCM_TAG_BITS, payload.nonce),
-+        )
-+        cipher.updateAAD(aad)
-+        return cipher.doFinal(payload.ciphertext)
-+    }
-+
-+    private fun getOrCreateKey(): SecretKey {
-+        (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)
-+            ?.let { entry -> return entry.secretKey }
-+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
-+        generator.init(
-+            KeyGenParameterSpec
-+                .Builder(
-+                    KEY_ALIAS,
-+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-+                )
-+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-+                .setKeySize(KEY_SIZE_BITS)
-+                .setUserAuthenticationRequired(false)
-+                .build(),
-+        )
-+        return generator.generateKey()
-+    }
-+
-+    companion object {
-+        private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
-+        private const val KEY_ALIAS = "offline_outbox_key_v1"
-+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
-+        private const val GCM_TAG_BITS = 128
-+        private const val KEY_SIZE_BITS = 256
-+    }
-+}
-+
-+data class SealedPayload(
-+    val nonce: ByteArray,
-+    val ciphertext: ByteArray,
-+)
 diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/util/OfflineErrors.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/util/OfflineErrors.kt
 new file mode 100644
-index 0000000..0000000
+index 0000000..5f2c910
 --- /dev/null
 +++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/offline/util/OfflineErrors.kt
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,143 @@
 +package com.x8bit.bitwarden.data.vault.offline.util
 +
++import java.io.EOFException
 +import java.io.IOException
 +import java.net.ConnectException
 +import java.net.NoRouteToHostException
@@ -1368,6 +1963,7 @@ index 0000000..0000000
 +import java.net.SocketTimeoutException
 +import java.net.UnknownHostException
 +import java.util.concurrent.TimeoutException
++import javax.net.ssl.SSLException
 +import javax.net.ssl.SSLHandshakeException
 +import javax.net.ssl.SSLPeerUnverifiedException
 +
@@ -1384,33 +1980,75 @@ index 0000000..0000000
 + */
 +fun Throwable.isConnectPhaseTimeout(): Boolean {
 +    if (this !is SocketTimeoutException) return false
-+    val text = message?.lowercase().orEmpty()
-+    return text.contains("connect timed out") ||
-+        text.contains("failed to connect") ||
-+        text.contains("connect timeout") ||
-+        text.contains("connection timed out")
++    return hasConnectionAbortedMessage() || hasConnectTimeoutMessage()
 +}
++
++/**
++ * Message signatures for a peer that went away before the request was ever written. A server
++ * that is powered off (the Tailscale case) does not complete the TLS handshake: the JDK/OkHttp
++ * pair surfaces this as `SSLHandshakeException: connection closed`, a bare [SSLException], or an
++ * [EOFException], and the exact subtype is not stable across versions. The message is.
++ */
++private fun Throwable.hasConnectionAbortedMessage(): Boolean {
++    val text = message?.lowercase().orEmpty()
++    if (text.isEmpty()) return false
++    return CONNECTION_ABORTED_MARKERS.any { text.contains(it) }
++}
++
++private fun Throwable.hasConnectTimeoutMessage(): Boolean {
++    val text = message?.lowercase().orEmpty()
++    if (text.isEmpty()) return false
++    return CONNECT_TIMEOUT_MARKERS.any { text.contains(it) }
++}
++
++private val CONNECTION_ABORTED_MARKERS = listOf(
++    "connection closed",
++    "connection reset",
++    "connection refused",
++    "connection shut down",
++    "broken pipe",
++    "unexpected eof",
++    "eof while",
++    "ssl handshake aborted",
++    "handshake failed",
++    "socket closed",
++    "software caused connection abort",
++)
++
++private val CONNECT_TIMEOUT_MARKERS = listOf(
++    "connect timed out",
++    "failed to connect",
++    "connect timeout",
++    "connection timed out",
++)
 +
 +/**
 + * The request definitely never reached the server, so replaying it cannot duplicate anything.
 + *
 + * This is a strictly narrower set than [isAmbiguousFailure]: a DNS failure, a refused connection,
-+ * an unroutable host, a failed TLS handshake or a connect-phase timeout all happen before any
-+ * HTTP bytes are written.
++ * an unroutable host, a failed TLS handshake (including a peer that closes the socket mid
++ * handshake) or a connect-phase timeout all happen before any HTTP bytes are written.
 + */
-+fun Throwable.isConnectionNotEstablished(): Boolean = when (this) {
-+    is UnknownHostException,
-+    is ConnectException,
-+    is NoRouteToHostException,
-+    is PortUnreachableException,
-+    is SSLHandshakeException,
-+    is SSLPeerUnverifiedException,
-+    -> true
++fun Throwable.isConnectionNotEstablished(): Boolean {
++    // Message-based detection first: a powered-off TLS peer frequently throws a generic
++    // SSLException or EOFException whose message is the only stable signal.
++    if (hasConnectionAbortedMessage()) return true
++    return when (this) {
++        is UnknownHostException,
++        is ConnectException,
++        is NoRouteToHostException,
++        is PortUnreachableException,
++        is SSLHandshakeException,
++        is SSLPeerUnverifiedException,
++        is SSLException,
++        is EOFException,
++        -> true
 +
-+    // A connect-phase timeout means the socket never came up, so nothing was written.
-+    is SocketTimeoutException -> isConnectPhaseTimeout()
++        // A connect-phase timeout means the socket never came up, so nothing was written.
++        is SocketTimeoutException -> isConnectPhaseTimeout()
 +
-+    else -> cause?.let { cause -> cause !== this && cause.isConnectionNotEstablished() } == true
++        else -> cause?.let { cause -> cause !== this && cause.isConnectionNotEstablished() } == true
++    }
 +}
 +
 +/**
@@ -1457,487 +2095,158 @@ index 0000000..0000000
 +    }
 +    null
 +}.getOrNull()
-diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/CipherManagerImpl.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/CipherManagerImpl.kt
---- a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/CipherManagerImpl.kt
-+++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/CipherManagerImpl.kt
-@@ -44,6 +44,8 @@
- import com.x8bit.bitwarden.data.vault.repository.util.toEncryptedNetworkCipher
- import com.x8bit.bitwarden.data.vault.repository.util.toEncryptedNetworkCipherResponse
- import com.x8bit.bitwarden.data.vault.repository.util.toEncryptedSdkCipher
-+import com.x8bit.bitwarden.data.vault.offline.OutboxCipherWriter
-+import com.x8bit.bitwarden.data.vault.offline.util.isOfflineUnreachable
- import com.x8bit.bitwarden.data.vault.repository.util.toNetworkAttachmentRequest
- import kotlinx.coroutines.CoroutineScope
- import kotlinx.coroutines.flow.first
-@@ -64,6 +66,7 @@
-     private val ciphersService: CiphersService,
-     private val vaultDiskSource: VaultDiskSource,
-     private val vaultSdkSource: VaultSdkSource,
-+    private val outboxCipherWriter: OutboxCipherWriter,
-     private val clock: Clock,
-     private val reviewPromptManager: ReviewPromptManager,
-     dispatcherManager: DispatcherManager,
-@@ -87,12 +90,16 @@
-     override suspend fun createCipher(cipherView: CipherView): CreateCipherResult {
-         val userId = activeUserId
-             ?: return CreateCipherResult.Error(error = NoActiveUserException())
-+        var offlineContext: EncryptionContext? = null
-         return vaultSdkSource
-             .encryptCipher(
-                 userId = userId,
-                 cipherView = cipherView,
-             )
--            .flatMap { ciphersService.createCipher(body = it.toEncryptedNetworkCipher()) }
-+            .flatMap { context ->
-+                offlineContext = context
-+                ciphersService.createCipher(body = context.toEncryptedNetworkCipher())
-+            }
-             .map { response ->
-                 when (response) {
-                     is CreateCipherResponseJson.Invalid -> {
-@@ -109,7 +116,27 @@
+diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/repository/model/CreateCipherResult.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/repository/model/CreateCipherResult.kt
+index ff2ef3d..c2a542c 100644
+--- a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/repository/model/CreateCipherResult.kt
++++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/repository/model/CreateCipherResult.kt
+@@ -14,6 +14,7 @@ sealed class CreateCipherResult {
+      */
+     data class Success(
+         val cipherId: String,
++        val savedOffline: Boolean = false,
+     ) : CreateCipherResult()
+ 
+     /**
+diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/repository/model/DeleteCipherResult.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/repository/model/DeleteCipherResult.kt
+index ccdda11..25c7854 100644
+--- a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/repository/model/DeleteCipherResult.kt
++++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/repository/model/DeleteCipherResult.kt
+@@ -10,7 +10,9 @@ sealed class DeleteCipherResult {
+     /**
+      * Cipher deleted successfully.
+      */
+-    data object Success : DeleteCipherResult()
++    data class Success(
++        val savedOffline: Boolean = false,
++    ) : DeleteCipherResult()
+ 
+     /**
+      * Generic error while deleting a cipher. The optional [errorMessage] may be displayed
+diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/repository/model/UpdateCipherResult.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/repository/model/UpdateCipherResult.kt
+index 8d1e583..8ee1f6d 100644
+--- a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/repository/model/UpdateCipherResult.kt
++++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/repository/model/UpdateCipherResult.kt
+@@ -10,7 +10,9 @@ sealed class UpdateCipherResult {
+     /**
+      * Cipher updated successfully.
+      */
+-    data object Success : UpdateCipherResult()
++    data class Success(
++        val savedOffline: Boolean = false,
++    ) : UpdateCipherResult()
+ 
+     /**
+      * Generic error while updating cipher. The optional [errorMessage] may be displayed directly in
+diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/ui/platform/feature/search/SearchViewModel.kt b/app/src/main/kotlin/com/x8bit/bitwarden/ui/platform/feature/search/SearchViewModel.kt
+index 305d1a3..bc92d2d 100644
+--- a/app/src/main/kotlin/com/x8bit/bitwarden/ui/platform/feature/search/SearchViewModel.kt
++++ b/app/src/main/kotlin/com/x8bit/bitwarden/ui/platform/feature/search/SearchViewModel.kt
+@@ -889,7 +889,7 @@ class SearchViewModel @Inject constructor(
                  }
              }
-             .fold(
--                onFailure = { CreateCipherResult.Error(error = it) },
-+                onFailure = { throwable ->
-+                    val context = offlineContext
-+                    if (context != null && throwable.isOfflineUnreachable()) {
-+                        outboxCipherWriter
-+                            .saveOfflineCreate(
-+                                userId = userId,
-+                                context = context,
-+                                cipherView = cipherView,
-+                                cause = throwable,
-+                            )
-+                            .fold(
-+                                onSuccess = { localId ->
-+                                    reviewPromptManager.registerAddCipherAction()
-+                                    CreateCipherResult.Success(cipherId = localId)
-+                                },
-+                                onFailure = { CreateCipherResult.Error(error = it) },
-+                            )
-+                    } else {
-+                        CreateCipherResult.Error(error = throwable)
-+                    }
-+                },
-                 onSuccess = {
-                     reviewPromptManager.registerAddCipherAction()
-                     it
-@@ -239,7 +266,22 @@
-             .onSuccess { vaultDiskSource.deleteCipher(userId = userId, cipherId = cipherId) }
-             .fold(
-                 onSuccess = { DeleteCipherResult.Success },
--                onFailure = { DeleteCipherResult.Error(error = it) },
-+                onFailure = { throwable ->
-+                    if (throwable.isOfflineUnreachable()) {
-+                        outboxCipherWriter
-+                            .saveOfflineHardDelete(
-+                                userId = userId,
-+                                cipherId = cipherId,
-+                                cause = throwable,
-+                            )
-+                            .fold(
-+                                onSuccess = { DeleteCipherResult.Success },
-+                                onFailure = { DeleteCipherResult.Error(error = it) },
-+                            )
-+                    } else {
-+                        DeleteCipherResult.Error(error = throwable)
-+                    }
-+                },
-             )
-     }
  
-@@ -252,9 +294,11 @@
-         // Unlike archive/unarchive, soft delete requires edit permissions, so the
-         // migration check is intentional here to ensure the cipher is up-to-date
-         // before deletion.
-+        var offlineContext: EncryptionContext? = null
-         return cipherView
-             .encryptCipherAndCheckForMigration(userId = userId, cipherId = cipherId)
-             .flatMap { encryptionContext ->
-+                offlineContext = encryptionContext
-                 ciphersService
-                     .softDeleteCipher(cipherId = cipherId)
-                     .flatMap {
-@@ -278,7 +322,24 @@
+-            UpdateCipherResult.Success -> {
++            is UpdateCipherResult.Success -> {
+                 // Complete the autofill selection flow
+                 useCipherForAutofill(cipherId = action.cipherId)
              }
-             .fold(
-                 onSuccess = { DeleteCipherResult.Success },
--                onFailure = { DeleteCipherResult.Error(error = it) },
-+                onFailure = { throwable ->
-+                    val context = offlineContext
-+                    if (context != null && throwable.isOfflineUnreachable()) {
-+                        outboxCipherWriter
-+                            .saveOfflineSoftDelete(
-+                                userId = userId,
-+                                cipherId = cipherId,
-+                                context = context,
-+                                cause = throwable,
-+                            )
-+                            .fold(
-+                                onSuccess = { DeleteCipherResult.Success },
-+                                onFailure = { DeleteCipherResult.Error(error = it) },
-+                            )
-+                    } else {
-+                        DeleteCipherResult.Error(error = throwable)
-+                    }
-+                },
-             )
-     }
+diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/ui/vault/feature/addedit/VaultAddEditViewModel.kt b/app/src/main/kotlin/com/x8bit/bitwarden/ui/vault/feature/addedit/VaultAddEditViewModel.kt
+index f1be06a..03ce449 100644
+--- a/app/src/main/kotlin/com/x8bit/bitwarden/ui/vault/feature/addedit/VaultAddEditViewModel.kt
++++ b/app/src/main/kotlin/com/x8bit/bitwarden/ui/vault/feature/addedit/VaultAddEditViewModel.kt
+@@ -2019,6 +2019,11 @@ class VaultAddEditViewModel @Inject constructor(
+             }
  
-@@ -369,15 +430,17 @@
-     ): UpdateCipherResult {
-         val userId = activeUserId
-             ?: return UpdateCipherResult.Error(error = NoActiveUserException())
-+        var offlineContext: EncryptionContext? = null
-         return vaultSdkSource
-             .encryptCipher(
-                 userId = userId,
-                 cipherView = cipherView,
-             )
--            .flatMap {
-+            .flatMap { context ->
-+                offlineContext = context
-                 ciphersService.updateCipher(
-                     cipherId = cipherId,
--                    body = it.toEncryptedNetworkCipher(),
-+                    body = context.toEncryptedNetworkCipher(),
+             is CreateCipherResult.Success -> {
++                val savedMessage = if (result.savedOffline) {
++                    "已离线保存，联网后自动同步".asText()
++                } else {
++                    state.savedSnackbarMessage
++                }
+                 if (state.shouldClearSpecialCircumstance) {
+                     specialCircumstanceManager.specialCircumstance = null
+                 }
+@@ -2034,13 +2039,19 @@ class VaultAddEditViewModel @Inject constructor(
+                     // An autofill selection is still in progress; return to the item listing
+                     // screen so the user can complete the selection.
+                     snackbarRelayManager.sendSnackbarData(
+-                        data = BitwardenSnackbarData(state.savedSnackbarMessage),
++                        data = BitwardenSnackbarData(savedMessage),
+                         relay = SnackbarRelay.CIPHER_CREATED,
+                     )
+                     sendEvent(event = VaultAddEditEvent.NavigateBack)
+                 } else {
+                     // The destination VaultItemViewModel doesn't exist yet, so it shows the
+                     // snackbar itself once created, using the showCreatedSnackbar nav arg.
++                    if (result.savedOffline) {
++                        snackbarRelayManager.sendSnackbarData(
++                            data = BitwardenSnackbarData(savedMessage),
++                            relay = SnackbarRelay.CIPHER_CREATED,
++                        )
++                    }
+                     sendEvent(
+                         event = VaultAddEditEvent.CloseAndNavigateToVaultItem(
+                             cipherId = result.cipherId,
+@@ -2077,8 +2088,13 @@ class VaultAddEditViewModel @Inject constructor(
+                 if (state.shouldExitOnSave) {
+                     sendEvent(event = VaultAddEditEvent.ExitApp)
+                 } else {
++                    val savedMessage = if (result.savedOffline) {
++                        "已离线保存，联网后自动同步".asText()
++                    } else {
++                        state.savedSnackbarMessage
++                    }
+                     snackbarRelayManager.sendSnackbarData(
+-                        data = BitwardenSnackbarData(state.savedSnackbarMessage),
++                        data = BitwardenSnackbarData(savedMessage),
+                         relay = SnackbarRelay.CIPHER_UPDATED,
+                     )
+                     sendEvent(event = VaultAddEditEvent.NavigateBack)
+@@ -2200,10 +2216,15 @@ class VaultAddEditViewModel @Inject constructor(
                  )
              }
-             .map { response ->
-@@ -399,7 +462,24 @@
-                 }
+ 
+-            DeleteCipherResult.Success -> {
++            is DeleteCipherResult.Success -> {
+                 clearDialogState()
++                val message = if (result.savedOffline) {
++                    "已离线删除，联网后自动同步".asText()
++                } else {
++                    BitwardenString.item_soft_deleted.asText()
++                }
+                 snackbarRelayManager.sendSnackbarData(
+-                    data = BitwardenSnackbarData(BitwardenString.item_soft_deleted.asText()),
++                    data = BitwardenSnackbarData(message),
+                     relay = SnackbarRelay.CIPHER_DELETED_SOFT,
+                 )
+                 sendEvent(VaultAddEditEvent.NavigateBack)
+diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/ui/vault/feature/item/VaultItemViewModel.kt b/app/src/main/kotlin/com/x8bit/bitwarden/ui/vault/feature/item/VaultItemViewModel.kt
+index 95876b3..0803592 100644
+--- a/app/src/main/kotlin/com/x8bit/bitwarden/ui/vault/feature/item/VaultItemViewModel.kt
++++ b/app/src/main/kotlin/com/x8bit/bitwarden/ui/vault/feature/item/VaultItemViewModel.kt
+@@ -1575,16 +1575,17 @@ class VaultItemViewModel @Inject constructor(
+                 )
              }
-             .fold(
--                onFailure = { UpdateCipherResult.Error(error = it) },
-+                onFailure = { throwable ->
-+                    val context = offlineContext
-+                    if (context != null && throwable.isOfflineUnreachable()) {
-+                        outboxCipherWriter
-+                            .saveOfflineUpdate(
-+                                userId = userId,
-+                                cipherId = cipherId,
-+                                context = context,
-+                                cause = throwable,
-+                            )
-+                            .fold(
-+                                onSuccess = { UpdateCipherResult.Success },
-+                                onFailure = { UpdateCipherResult.Error(error = it) },
-+                            )
-+                    } else {
-+                        UpdateCipherResult.Error(error = throwable)
-+                    }
-+                },
-                 onSuccess = { it },
-             )
-     }
-diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/VaultDiskSourceImpl.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/VaultDiskSourceImpl.kt
---- a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/VaultDiskSourceImpl.kt
-+++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/VaultDiskSourceImpl.kt
-@@ -4,6 +4,7 @@
- import com.bitwarden.core.data.repository.util.bufferedMutableSharedFlow
- import com.bitwarden.core.data.util.decodeFromStringWithErrorCallback
- import com.bitwarden.network.model.SyncResponseJson
-+import com.x8bit.bitwarden.data.vault.offline.dao.OutboxDao
- import com.x8bit.bitwarden.data.vault.datasource.disk.dao.CiphersDao
- import com.x8bit.bitwarden.data.vault.datasource.disk.dao.CollectionsDao
- import com.x8bit.bitwarden.data.vault.datasource.disk.dao.DomainsDao
-@@ -36,6 +37,7 @@
-     private val domainsDao: DomainsDao,
-     private val foldersDao: FoldersDao,
-     private val sendsDao: SendsDao,
-+    private val outboxDao: OutboxDao,
-     private val json: Json,
-     private val dispatcherManager: DispatcherManager,
- ) : VaultDiskSource {
-@@ -353,6 +355,17 @@
-         userId: String,
-         vault: SyncResponseJson,
-     ) {
-+        // Anything the outbox still owns must survive an incoming sync payload. Without this
-+        // gate the ciphers table is emptied and refilled, which silently drops local edits that
-+        // have not reached the server yet.
-+        val pendingIds = outboxDao
-+            .getUnflushed(userId = userId)
-+            .map { op -> op.entityId }
-+            .toSet()
-+        if (pendingIds.isNotEmpty()) {
-+            mergeVaultData(userId = userId, vault = vault, keepIds = pendingIds)
-+            return
-+        }
-         coroutineScope {
-             val deferredCiphers = async {
-                 ciphersDao.replaceAllCiphers(
-@@ -438,6 +451,104 @@
-         }
-     }
  
-+    /**
-+     * Applies an incoming sync payload while preserving every record the outbox still owns.
-+     *
-+     * Records the server no longer knows about are removed, matching the semantics of
-+     * [replaceVaultData], except for the ids in [keepIds]. Only ciphers are merged; collections,
-+     * folders, sends and domains are replaced as before, because offline mutation is scoped to
-+     * personal ciphers.
-+     */
-+    private suspend fun mergeVaultData(
-+        userId: String,
-+        vault: SyncResponseJson,
-+        keepIds: Set<String>,
-+    ) {
-+        val keepList = keepIds.toList()
-+        coroutineScope {
-+            val deferredCiphers = async {
-+                ciphersDao.replaceAllCiphersSkipping(
-+                    userId = userId,
-+                    ciphers = vault.ciphers.orEmpty().map { cipher ->
-+                        CipherEntity(
-+                            id = cipher.id,
-+                            userId = userId,
-+                            cipherType = json.encodeToString(cipher.type),
-+                            cipherJson = json.encodeToString(cipher),
-+                            organizationId = cipher.organizationId,
-+                        )
-+                    },
-+                    keepIds = keepList,
-+                )
-+            }
-+            val deferredCollections = async {
-+                collectionsDao.replaceAllCollections(
-+                    userId = userId,
-+                    collections = vault.collections.orEmpty().map { collection ->
-+                        CollectionEntity(
-+                            userId = userId,
-+                            id = collection.id,
-+                            name = collection.name,
-+                            organizationId = collection.organizationId,
-+                            shouldHidePasswords = collection.shouldHidePasswords,
-+                            externalId = collection.externalId,
-+                            isReadOnly = collection.isReadOnly,
-+                            canManage = collection.canManage,
-+                            defaultUserCollectionEmail = collection.defaultUserCollectionEmail,
-+                            type = json.encodeToString(collection.type),
-+                        )
-+                    },
-+                )
-+            }
-+            launch {
-+                domainsDao.insertDomains(
-+                    domains = DomainsEntity(
-+                        userId = userId,
-+                        domainsJson = vault.domains?.let { json.encodeToString(it) },
-+                    ),
-+                )
-+            }
-+            val deferredFolders = async {
-+                foldersDao.replaceAllFolders(
-+                    userId = userId,
-+                    folders = vault.folders.orEmpty().map { folder ->
-+                        FolderEntity(
-+                            userId = userId,
-+                            id = folder.id,
-+                            name = folder.name,
-+                            revisionDate = folder.revisionDate,
-+                        )
-+                    },
-+                )
-+            }
-+            val deferredSends = async {
-+                sendsDao.replaceAllSends(
-+                    userId = userId,
-+                    sends = vault.sends.orEmpty().map { send ->
-+                        SendEntity(
-+                            userId = userId,
-+                            id = send.id,
-+                            sendType = json.encodeToString(send.type),
-+                            sendJson = json.encodeToString(send),
-+                        )
-+                    },
-+                )
-+            }
-+            if (!deferredCiphers.await()) {
-+                forceCiphersFlow.tryEmit(emptyList())
-+            }
-+            if (!deferredCollections.await()) {
-+                forceCollectionsFlow.tryEmit(emptyList())
-+            }
-+            if (!deferredFolders.await()) {
-+                forceFolderFlow.tryEmit(emptyList())
-+            }
-+            if (!deferredSends.await()) {
-+                forceSendFlow.tryEmit(emptyList())
-+            }
-+        }
-+    }
-+
-     override suspend fun resyncVaultData(userId: String) {
-         coroutineScope {
-             val deferredCiphers = async { getCiphersFlow(userId = userId).first() }
-diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/database/VaultDatabase.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/database/VaultDatabase.kt
---- a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/database/VaultDatabase.kt
-+++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/database/VaultDatabase.kt
-@@ -17,6 +17,8 @@
- import com.x8bit.bitwarden.data.vault.datasource.disk.entity.DomainsEntity
- import com.x8bit.bitwarden.data.vault.datasource.disk.entity.FolderEntity
- import com.x8bit.bitwarden.data.vault.datasource.disk.entity.SendEntity
-+import com.x8bit.bitwarden.data.vault.offline.dao.OutboxDao
-+import com.x8bit.bitwarden.data.vault.offline.entity.OutboxEntity
- 
- /**
-  * Room database for storing any persisted data from the vault sync.
-@@ -28,14 +30,16 @@
-         DomainsEntity::class,
-         FolderEntity::class,
-         SendEntity::class,
-+        OutboxEntity::class,
-     ],
--    version = 10,
-+    version = 11,
-     exportSchema = true,
-     autoMigrations = [
-         AutoMigration(from = 6, to = 7),
-         AutoMigration(from = 7, to = 8),
-         AutoMigration(from = 8, to = 9),
-         AutoMigration(from = 9, to = 10, RemoveTotpAutoMigration::class),
-+        AutoMigration(from = 10, to = 11),
-     ],
- )
- @ColumnTypeConverters(InstantTypeConverter::class)
-@@ -65,6 +69,11 @@
-      * Provides the DAO for accessing send data.
-      */
-     abstract fun sendsDao(): SendsDao
-+
-+    /**
-+     * Provides the DAO for accessing the offline outbox.
-+     */
-+    abstract fun outboxDao(): OutboxDao
- }
- 
- /**
-diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/di/VaultDiskModule.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/di/VaultDiskModule.kt
---- a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/di/VaultDiskModule.kt
-+++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/di/VaultDiskModule.kt
-@@ -15,6 +15,7 @@
- import com.x8bit.bitwarden.data.vault.datasource.disk.dao.FoldersDao
- import com.x8bit.bitwarden.data.vault.datasource.disk.dao.SendsDao
- import com.x8bit.bitwarden.data.vault.datasource.disk.database.VaultDatabase
-+import com.x8bit.bitwarden.data.vault.offline.dao.OutboxDao
- import dagger.Module
- import dagger.Provides
- import dagger.hilt.InstallIn
-@@ -65,12 +66,17 @@
- 
-     @Provides
-     @Singleton
-+    fun provideOutboxDao(database: VaultDatabase): OutboxDao = database.outboxDao()
-+
-+    @Provides
-+    @Singleton
-     fun provideVaultDiskSource(
-         ciphersDao: CiphersDao,
-         collectionsDao: CollectionsDao,
-         domainsDao: DomainsDao,
-         foldersDao: FoldersDao,
-         sendsDao: SendsDao,
-+        outboxDao: OutboxDao,
-         json: Json,
-         dispatcherManager: DispatcherManager,
-     ): VaultDiskSource = VaultDiskSourceImpl(
-@@ -79,6 +85,7 @@
-         domainsDao = domainsDao,
-         foldersDao = foldersDao,
-         sendsDao = sendsDao,
-+        outboxDao = outboxDao,
-         json = json,
-         dispatcherManager = dispatcherManager,
-     )
-diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/dao/CiphersDao.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/dao/CiphersDao.kt
---- a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/dao/CiphersDao.kt
-+++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/datasource/disk/dao/CiphersDao.kt
-@@ -113,4 +113,28 @@
-         )
-     """)
-     fun hasPersonalCiphersFlow(userId: String): Flow<Boolean>
-+
-+    /**
-+     * Replaces every stored cipher for [userId] with [ciphers], but leaves any cipher whose id
-+     * appears in [keepIds] untouched. Used when the local vault holds mutations that have not
-+     * reached the server yet: the server's copy of those records must not overwrite them.
-+     *
-+     * Returns `true` if any row was deleted or inserted.
-+     */
-+    @Transaction
-+    suspend fun replaceAllCiphersSkipping(
-+        userId: String,
-+        ciphers: List<CipherEntity>,
-+        keepIds: List<String>,
-+    ): Boolean {
-+        val keep = keepIds.toSet()
-+        val removals = getAllCiphers(userId = userId)
-+            .map { entity -> entity.id }
-+            .filterNot { id -> keep.contains(id) }
-+        if (removals.isNotEmpty()) {
-+            deleteSelectedCiphers(userId = userId, cipherIds = removals)
-+        }
-+        insertCiphers(ciphers = ciphers.filterNot { entity -> keep.contains(entity.id) })
-+        return removals.isNotEmpty() || ciphers.isNotEmpty()
-+    }
- }
-diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/BitwardenApplication.kt b/app/src/main/kotlin/com/x8bit/bitwarden/BitwardenApplication.kt
---- a/app/src/main/kotlin/com/x8bit/bitwarden/BitwardenApplication.kt
-+++ b/app/src/main/kotlin/com/x8bit/bitwarden/BitwardenApplication.kt
-@@ -14,6 +14,7 @@
- import com.x8bit.bitwarden.data.platform.manager.network.NetworkConfigManager
- import com.x8bit.bitwarden.data.platform.manager.restriction.RestrictionManager
- import com.x8bit.bitwarden.data.platform.repository.EnvironmentRepository
-+import com.x8bit.bitwarden.data.vault.offline.OfflineSyncScheduler
- import dagger.Lazy
- import dagger.hilt.android.HiltAndroidApp
- import timber.log.Timber
-@@ -55,6 +56,9 @@
-     lateinit var environmentRepository: EnvironmentRepository
- 
-     @Inject
-+    lateinit var offlineSyncScheduler: OfflineSyncScheduler
-+
-+    @Inject
-     lateinit var imageLoader: Lazy<ImageLoader>
- 
-     override fun onCreate() {
-@@ -63,6 +67,7 @@
-         // override the environmentRepository values.
-         restrictionManager.initialize()
-         environmentRepository.initialize()
-+        offlineSyncScheduler.ensureScheduled()
-     }
- 
-     override fun onLowMemory() {
-diff --git a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/di/VaultManagerModule.kt b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/di/VaultManagerModule.kt
---- a/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/di/VaultManagerModule.kt
-+++ b/app/src/main/kotlin/com/x8bit/bitwarden/data/vault/manager/di/VaultManagerModule.kt
-@@ -33,6 +33,7 @@
- import com.x8bit.bitwarden.data.vault.datasource.sdk.VaultSdkSource
- import com.x8bit.bitwarden.data.vault.manager.CipherManager
- import com.x8bit.bitwarden.data.vault.manager.CipherManagerImpl
-+import com.x8bit.bitwarden.data.vault.offline.OutboxCipherWriter
- import com.x8bit.bitwarden.data.vault.manager.CredentialExchangeImportManager
- import com.x8bit.bitwarden.data.vault.manager.CredentialExchangeImportManagerImpl
- import com.x8bit.bitwarden.data.vault.manager.FolderManager
-@@ -109,6 +110,7 @@
-         reviewPromptManager: ReviewPromptManager,
-         dispatcherManager: DispatcherManager,
-         pushManager: PushManager,
-+        outboxCipherWriter: OutboxCipherWriter,
-     ): CipherManager = CipherManagerImpl(
-         downloadService = downloadService,
-         fileManager = fileManager,
-@@ -117,6 +119,7 @@
-         ciphersService = ciphersService,
-         vaultDiskSource = vaultDiskSource,
-         vaultSdkSource = vaultSdkSource,
-+        outboxCipherWriter = outboxCipherWriter,
-         clock = clock,
-         reviewPromptManager = reviewPromptManager,
-         dispatcherManager = dispatcherManager,
+-            DeleteCipherResult.Success -> {
++            is DeleteCipherResult.Success -> {
+                 dismissDialog()
++                val message = if (result.savedOffline) {
++                    "已离线删除，联网后自动同步".asText()
++                } else if (state.isCipherDeleted) {
++                    BitwardenString.item_deleted.asText()
++                } else {
++                    BitwardenString.item_soft_deleted.asText()
++                }
+                 snackbarRelayManager.sendSnackbarData(
+-                    data = BitwardenSnackbarData(
+-                        message = if (state.isCipherDeleted) {
+-                            BitwardenString.item_deleted.asText()
+-                        } else {
+-                            BitwardenString.item_soft_deleted.asText()
+-                        },
+-                    ),
++                    data = BitwardenSnackbarData(message = message),
+                     relay = SnackbarRelay.CIPHER_DELETED,
+                 )
+                 sendEvent(VaultItemEvent.NavigateBack)
